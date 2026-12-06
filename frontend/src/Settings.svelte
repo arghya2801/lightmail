@@ -16,6 +16,7 @@
   let busy = $state(false)
   let error = $state('')
   let saveError = $state('')
+  let saving = $state(false)
   let saved = '' // cfg as last loaded or saved
   $effect(() => {
     dirty = !!cfg && JSON.stringify(cfg) !== saved
@@ -58,16 +59,21 @@
 
   async function save(e) {
     e.preventDefault()
+    if (saving) return
+    saving = true
     saveError = ''
+    const snapshot = $state.snapshot(cfg)
     try {
-      await SaveConfig({ ...cfg, ...look, syncMinutes: +cfg.syncMinutes || 15 })
+      await SaveConfig({ ...snapshot, ...$state.snapshot(look), syncMinutes: +snapshot.syncMinutes || 15 })
     } catch (e) {
       saveError = "Couldn't save. " + e
       return
+    } finally {
+      saving = false
     }
-    saved = JSON.stringify(cfg)
-    dirty = false
-    onsaved()
+    saved = JSON.stringify(snapshot)
+    dirty = JSON.stringify(cfg) !== saved
+    if (!dirty) onsaved()
   }
 </script>
 
@@ -155,7 +161,7 @@
     </fieldset>
 
     <div>
-      <button class="primary" type="submit" disabled={!cfg.labels.length}>Save and sync</button>
+      <button class="primary" type="submit" disabled={saving || !cfg.labels.length}>Save and sync</button>
       {#if !cfg.labels.length}<span class="hint muted">Pick at least one label to sync.</span>{/if}
       {#if saveError}<p class="error" role="alert">{saveError}</p>{/if}
     </div>

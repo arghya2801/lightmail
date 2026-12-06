@@ -50,7 +50,15 @@
   const out = matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 150
 
   const firstDir = { date: 'desc', unread: 'desc', star: 'desc', sender: 'asc', subject: 'asc' }
-  let keys = $derived(sort.split(',').map((t) => t.split(':')))
+  let keys = $derived.by(() => {
+    const seen = new Set()
+    const result = (typeof sort === 'string' ? sort : '').split(',').map((t) => t.split(':')).filter(([col]) => {
+      if (!Object.hasOwn(firstDir, col) || seen.has(col)) return false
+      seen.add(col)
+      return true
+    }).map(([col, dir]) => [col, dir === 'desc' ? 'desc' : 'asc'])
+    return result.length ? result : [['date', 'desc']]
+  })
   function sortBy(col, e) {
     const i = keys.findIndex(([c]) => c === col)
     const flip = (d) => (d === 'asc' ? 'desc' : 'asc')
@@ -59,7 +67,24 @@
     else if (i < 0) next = [...keys, [col, firstDir[col]]]
     else if (keys[i][1] === firstDir[col]) next = keys.map((k, j) => (j === i ? [col, flip(k[1])] : k))
     else next = keys.filter((_, j) => j !== i)
+    updateSort(next)
+  }
+  function sortKeys(node) {
+    function onkey(e) {
+      if (e.key === 'Escape') { node.open = false; node.querySelector('summary').focus() }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) e.stopPropagation()
+    }
+    node.addEventListener('keydown', onkey)
+    return { destroy: () => node.removeEventListener('keydown', onkey) }
+  }
+  function updateSort(next) {
     onsort(next.length ? next.map((k) => k.join(':')).join(',') : 'date:desc')
+  }
+  function moveSort(i, step) {
+    const next = keys.map((k) => [...k])
+    const j = i + step
+    ;[next[i], next[j]] = [next[j], next[i]]
+    updateSort(next)
   }
   const cols = { unread: 'Unread', star: 'Starred', sender: 'Sender', subject: 'Subject', date: 'Date' }
   const dirNames = { sender: ['A to Z', 'Z to A'], subject: ['A to Z', 'Z to A'], date: ['oldest first', 'newest first'], unread: ['read first', 'unread first'], star: ['unstarred first', 'starred first'] }
@@ -80,6 +105,34 @@
     {text}{#if i >= 0}{keys[i][1] === 'desc' ? ' ↓' : ' ↑'}{#if keys.length > 1}<sup>{i + 1}</sup>{/if}{/if}
   </button>
 {/snippet}
+
+<details class="sort-control" use:sortKeys>
+  <summary>Sort</summary>
+  <div class="sort-options">
+    <p>Sort levels, in order</p>
+    <ol>
+      {#each keys as [col, dir], i (col)}
+        <li>
+          <span>{cols[col]}: {dirName(col, dir)}</span>
+          <button type="button" aria-label="Move {cols[col]} up" disabled={i === 0} onclick={() => moveSort(i, -1)}>Up</button>
+          <button type="button" aria-label="Move {cols[col]} down" disabled={i === keys.length - 1} onclick={() => moveSort(i, 1)}>Down</button>
+          <button type="button" aria-label="Reverse {cols[col]} order" onclick={() => updateSort(keys.map((k, j) => j === i ? [col, dir === 'asc' ? 'desc' : 'asc'] : k))}>Reverse</button>
+          <button type="button" aria-label="Remove {cols[col]} sort level" disabled={keys.length === 1} onclick={() => updateSort(keys.filter((_, j) => j !== i))}>Remove</button>
+        </li>
+      {/each}
+    </ol>
+    {#if keys.length < Object.keys(cols).length}
+      <label>Add level
+        <select aria-label="Add sort level" value="" onchange={(e) => { const col = e.currentTarget.value; if (col) updateSort([...keys, [col, firstDir[col]]]); e.currentTarget.value = '' }}>
+          <option value="">Choose a field</option>
+          {#each Object.entries(cols).filter(([col]) => !keys.some(([key]) => key === col)) as [col, name]}
+            <option value={col}>{name}</option>
+          {/each}
+        </select>
+      </label>
+    {/if}
+  </div>
+</details>
 
 <div class="head" class:table>
   <div class="pick">{@render heading('unread', '●')}</div>
@@ -117,6 +170,16 @@
 </div>
 
 <style>
+  .sort-control { position: relative; padding: 4px var(--row-px); border-bottom: 1px solid var(--rule); font-size: 12px; }
+  .sort-control summary { cursor: pointer; width: fit-content; }
+  .sort-options { position: absolute; z-index: 3; top: 100%; left: 0; width: min(460px, 100%); max-height: 60vh; overflow: auto; padding: 12px; background: var(--paper); border: 1px solid var(--rule); box-shadow: 0 4px 12px #0003; }
+  .sort-options p { margin: 0 0 8px; }
+  .sort-options ol { margin: 0 0 8px; padding-left: 24px; }
+  .sort-options li { margin: 4px 0; }
+  .sort-options li span { display: inline-block; min-width: 12em; }
+  .sort-options button { border: 1px solid var(--rule); margin-left: 4px; padding: 2px 4px; }
+  .sort-options button:disabled { opacity: 0.5; cursor: default; }
+  .sort-options select { margin-left: 4px; padding: 2px; }
   .items { overflow-y: auto; flex: 1; }
   .item {
     display: grid; align-items: center; column-gap: 6px; row-gap: var(--row-gap);

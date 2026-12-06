@@ -1,9 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"compress/flate"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"net/url"
@@ -12,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
@@ -22,13 +28,15 @@ import (
 
 // App is the whole frontend API; every exported method is bound to JS.
 type App struct {
-	ctx     context.Context
-	dir     string
-	store   *Store
-	mu      sync.Mutex // guards cfg
-	cfg     Config
-	syncing sync.Mutex
-	dial    func() (*imapclient.Client, error) // swapped in tests
+	ctx          context.Context
+	dir          string
+	store        *Store
+	mu           sync.Mutex // guards cfg
+	cfg          Config
+	syncing      sync.Mutex
+	fullPending  atomic.Bool
+	inboxPending atomic.Bool
+	dial         func() (*imapclient.Client, error) // swapped in tests
 
 	connMu sync.Mutex // guards conn, the connection for clicks (open, move, flags)
 	conn   *session
@@ -47,10 +55,13 @@ func NewApp(dir string, portable bool, store *Store) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := bindCacheAccount(dir, c); err != nil {
+		return nil, err
+	}
 	a := &App{dir: dir, store: store, cfg: c}
 	a.dial = func() (*imapclient.Client, error) { return dial(a.config(), clientOpts) }
 	a.dialIdle = func(o *imapclient.Options) (*imapclient.Client, error) { return dial(a.config(), o) }
-	a.inboxChanged = a.Sync
+	a.inboxChanged = a.syncInbox
 	return a, nil
 }
 
@@ -88,14 +99,77 @@ func (a *App) saveDir() string {
 	return d
 }
 
+func cmpHost(host string) string {
+	if host == "" {
+		return "imap.gmail.com:993"
+	}
+	return host
+}
+
+func bindCacheAccount(dir string, c Config) error {
+	if dir == "" {
+		return nil
+	}
+	path := filepath.Join(dir, "cache-account")
+	account := strings.ToLower(strings.TrimSpace(c.User))
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.ToLower(cmpHost(c.Host))+"\x00"+account)))
+	owner, err := os.ReadFile(path)
+	if err == nil {
+		if string(owner) != key {
+			return errors.New("this cache belongs to another mail account; use a separate LIGHTMAIL_DATA profile")
+		}
+		return nil
+	}
+	if !os.IsNotExist(err) || account == "" {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if os.IsExist(err) {
+		return bindCacheAccount(dir, c)
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(key); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
 func (a *App) SaveConfig(c Config) error {
 	if c.Host == "" {
 		c.Host = "imap.gmail.com:993"
 	}
 	a.mu.Lock()
+	if a.cfg.User != "" && (!strings.EqualFold(strings.TrimSpace(a.cfg.User), strings.TrimSpace(c.User)) ||
+		!strings.EqualFold(cmpHost(a.cfg.Host), cmpHost(c.Host))) {
+		a.mu.Unlock()
+		return errors.New("use a separate LIGHTMAIL_DATA profile for a different mail account")
+	}
+	if a.cfg.User == "" && a.store != nil {
+		var hasMail bool
+		if err := a.store.db.QueryRow("SELECT EXISTS(SELECT 1 FROM messages)").Scan(&hasMail); err != nil || hasMail {
+			a.mu.Unlock()
+			if err != nil {
+				return err
+			}
+			return errors.New("this profile contains unassigned mail; use a separate LIGHTMAIL_DATA profile")
+		}
+	}
+	if err := bindCacheAccount(a.dir, c); err != nil {
+		a.mu.Unlock()
+		return err
+	}
 	c.PasswordError = ""
+	if c.Password != "" && c.Password == a.cfg.Password {
+		c.passwordCipher, c.cipherPassword = a.cfg.passwordCipher, a.cfg.cipherPassword
+	}
 	c.Snoozed = a.cfg.Snoozed // Settings holds a copy from when it opened
-	if err := saveConfig(a.dir, c); err != nil {
+	if err := saveStoredConfig(a.dir, &c); err != nil {
 		a.mu.Unlock()
 		return err
 	}
@@ -119,7 +193,7 @@ func (a *App) SetAppearance(density, layout string, scale int) error {
 	defer a.mu.Unlock()
 	c := a.cfg
 	c.Density, c.Layout, c.Scale = density, layout, scale
-	if err := saveConfig(a.dir, c); err != nil {
+	if err := saveStoredConfig(a.dir, &c); err != nil {
 		return err
 	}
 	a.cfg = c
@@ -131,7 +205,7 @@ func (a *App) SetReaderZoom(zoom int) error {
 	defer a.mu.Unlock()
 	c := a.cfg
 	c.ReaderZoom = min(max(zoom, 50), 200)
-	if err := saveConfig(a.dir, c); err != nil {
+	if err := saveStoredConfig(a.dir, &c); err != nil {
 		return err
 	}
 	a.cfg = c
@@ -175,6 +249,14 @@ func (a *App) ChooseSaveDir() (string, error) {
 // none. A dropped connection (Gmail closes idle ones) is redialed once; a
 // server refusal (NO/BAD) is returned as is.
 func (a *App) imap(f func(*session) error) error {
+	return a.imapRun(f, true)
+}
+
+func (a *App) imapWrite(f func(*session) error) error {
+	return a.imapRun(f, false)
+}
+
+func (a *App) imapRun(f func(*session) error, retry bool) error {
 	a.connMu.Lock()
 	defer a.connMu.Unlock()
 	for try := 0; ; try++ {
@@ -187,11 +269,14 @@ func (a *App) imap(f func(*session) error) error {
 		}
 		err := f(a.conn)
 		var refused *imap.Error
-		if err == nil || errors.As(err, &refused) || try == 1 {
+		if err == nil || errors.As(err, &refused) {
 			return err
 		}
 		a.conn.cl.Close()
 		a.conn = nil
+		if !retry || try == 1 {
+			return err
+		}
 	}
 }
 
@@ -305,21 +390,60 @@ func (a *App) GetSyncStatus() SyncStatus {
 	return a.status
 }
 
-// Sync brings every picked folder up to date. Concurrent calls are no-ops.
 func (a *App) Sync() {
-	if !a.syncing.TryLock() {
-		return
+	a.fullPending.Store(true)
+	a.runSync()
+}
+
+func (a *App) syncInbox() {
+	a.inboxPending.Store(true)
+	a.runSync()
+}
+
+func (a *App) runSync() {
+	for a.syncing.TryLock() {
+		full, inbox := a.fullPending.Swap(false), a.inboxPending.Swap(false)
+		if full || inbox {
+			c := a.config()
+			if len(c.Labels) != 0 && c.Password != "" {
+				a.emit(SyncStatus{Running: true})
+				a.pushFlags()
+				var err error
+				if full {
+					err = a.syncAll(c.Labels)
+				} else {
+					err = a.syncOnlyInbox(c.Labels)
+				}
+				if err != nil {
+					a.emit(SyncStatus{Error: err.Error()})
+				}
+			}
+		}
+		a.syncing.Unlock()
+		if !a.fullPending.Load() && !a.inboxPending.Load() {
+			return
+		}
 	}
-	defer a.syncing.Unlock()
-	c := a.config()
-	if len(c.Labels) == 0 || c.Password == "" {
-		return
+}
+
+func (a *App) syncOnlyInbox(labels []string) error {
+	inbox := a.store.roleFolder("inbox")
+	if inbox == "" || !slices.Contains(labels, inbox) {
+		a.emit(SyncStatus{})
+		return nil
 	}
-	a.emit(SyncStatus{Running: true})
-	a.pushFlags() // first, so the reconcile below sees local changes on the server
-	if err := a.syncAll(c.Labels); err != nil {
-		a.emit(SyncStatus{Error: err.Error()})
+	cl, err := a.dial()
+	if err != nil {
+		return err
 	}
+	ss := &session{cl: cl}
+	defer func() { ss.cl.Logout() }()
+	count := 0
+	err = a.store.syncLabel(ss, inbox, func(n int) { count = n }, a.dial)
+	if err == nil {
+		a.emit(SyncStatus{Count: count})
+	}
+	return err
 }
 
 // syncAll runs one sync on its own connection, so clicks never wait behind it.
@@ -337,44 +461,41 @@ func (a *App) syncAll(labels []string) error {
 	if err := a.store.setFolders(folders); err != nil {
 		return err
 	}
-	var live []string // picked folders that still exist on the server
+	picked := make(map[string]bool, len(labels))
+	for _, name := range labels {
+		picked[name] = true
+	}
+	var live []string
 	for _, f := range folders {
-		if slices.Contains(labels, f.Name) {
+		if picked[f.Name] {
 			live = append(live, f.Name)
 		}
 	}
-	fetched := 0 // new messages across all folders
-	for _, l := range live {
+	fetched := 0
+	var syncErrors []error
+	for i, label := range live {
 		done := 0
-		recovered := map[imap.UID]bool{}
-		for {
-			err := a.store.syncLabel(ss, l, func(n int) {
-				done = n
-				a.emit(SyncStatus{Running: true, Label: l, Count: fetched + n})
-			})
-			fetched += done
-			done = 0
-			var malformed *bodyStructureError
-			if !errors.As(err, &malformed) || recovered[malformed.uid] {
-				if err != nil {
-					return err
+		err := a.store.syncLabel(ss, label, func(n int) {
+			done = n
+			a.emit(SyncStatus{Running: true, Label: label, Count: fetched + n})
+		}, a.dial)
+		fetched += done
+		if err != nil {
+			syncErrors = append(syncErrors, fmt.Errorf("%s: %w", label, err))
+			if i+1 < len(live) {
+				ss.cl.Close()
+				other, dialErr := a.dial()
+				if dialErr != nil {
+					return errors.Join(append(syncErrors, dialErr)...)
 				}
-				break
-			}
-			recovered[malformed.uid] = true
-			// A decode error closes the connection. Read this message as raw MIME instead.
-			ss.cl.Close()
-			cl, err := a.dial()
-			if err != nil {
-				return err
-			}
-			ss.cl, ss.sel = cl, ""
-			if err := a.store.fetchBodies(ss, l, []imap.UID{malformed.uid}); err != nil {
-				return err
+				ss = &session{cl: other}
 			}
 		}
 	}
 	if err := a.store.prune(live); err != nil {
+		return err
+	}
+	if err := errors.Join(syncErrors...); err != nil {
 		return err
 	}
 	a.emit(SyncStatus{Count: fetched})
@@ -394,7 +515,7 @@ func (a *App) syncAll(labels []string) error {
 // pushFlags sends queued read/starred changes. Failures stay queued.
 func (a *App) pushFlags() {
 	var n int
-	if a.store.db.QueryRow(`SELECT count(*) FROM pending_flags`).Scan(&n); n == 0 {
+	if a.store.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pending_flags)`).Scan(&n); n == 0 {
 		return
 	}
 	if err := a.imap(a.store.pushFlags); err != nil {
@@ -427,23 +548,38 @@ func (a *App) SetFlag(id int64, flag string, value bool) error {
 	return nil
 }
 
-// raw returns the whole message, downloading and caching it on first open.
-func (a *App) raw(id int64) ([]byte, error) {
-	if b, err := a.store.body(id); b != nil || err != nil {
-		return b, err
-	}
-	label, uid, err := a.store.location(id)
+func (a *App) parsedMessage(id int64) (*Msg, error) {
+	b, err := a.store.body(id)
 	if err != nil {
 		return nil, err
 	}
-	if err := a.imap(func(s *session) error { return a.store.fetchBodies(s, label, []imap.UID{imap.UID(uid)}) }); err != nil {
+	if b != nil {
+		return parseMsg(b)
+	}
+	label, uid, validity, err := a.store.bodyLocation(id)
+	if err != nil {
 		return nil, err
 	}
-	b, err := a.store.body(id)
-	if b == nil && err == nil {
-		err = errors.New("the server returned no message; it may have been moved or deleted, try syncing")
+	var parsed *Msg
+	err = a.imap(func(s *session) error {
+		if cached, err := a.store.body(id); cached != nil || err != nil {
+			b = cached
+			return err
+		}
+		var err error
+		b, parsed, err = a.store.fetchBody(s, label, uid, validity)
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
-	return b, err
+	if parsed != nil {
+		return parsed, nil
+	}
+	if b == nil {
+		return nil, errors.New("the server returned no message; it may have been moved or deleted, try syncing")
+	}
+	return parseMsg(b)
 }
 
 // Open returns a message ready to render and marks it read, here and on the
@@ -454,11 +590,7 @@ func (a *App) Open(id int64, images bool) (Msg, error) {
 	if err != nil {
 		return m, err
 	}
-	raw, err := a.raw(id)
-	if err != nil {
-		return m, err
-	}
-	p, err := parseMsg(raw)
+	p, err := a.parsedMessage(id)
 	if err != nil {
 		return m, err
 	}
@@ -476,8 +608,7 @@ func (a *App) Open(id int64, images bool) (Msg, error) {
 		return m, err
 	}
 	if !m.Read {
-		m.Read = true
-		a.SetFlag(id, `\Seen`, true)
+		m.Read = a.SetFlag(id, `\Seen`, true) == nil
 	}
 	return m, nil
 }
@@ -490,7 +621,7 @@ func (a *App) AllowImages(sender string) error {
 	if !slices.Contains(c.ImageSenders, sender) {
 		c.ImageSenders = append(slices.Clone(c.ImageSenders), sender)
 	}
-	if err := saveConfig(a.dir, c); err != nil {
+	if err := saveStoredConfig(a.dir, &c); err != nil {
 		return err
 	}
 	a.cfg = c
@@ -501,21 +632,23 @@ func (a *App) AllowImages(sender string) error {
 // takes one-click requests it sends one and returns true; otherwise it opens
 // the unsubscribe page, or a mail link in the default mail app, and returns false.
 func (a *App) Unsubscribe(id int64) (bool, error) {
-	raw, err := a.raw(id)
-	if err != nil {
-		return false, err
-	}
-	p, err := parseMsg(raw)
+	p, err := a.parsedMessage(id)
 	if err != nil {
 		return false, err
 	}
 	if p.Unsubscribe == "" {
 		return false, errors.New("this message has no unsubscribe link")
 	}
-	if !p.OneClick {
-		return false, a.OpenLink(p.Unsubscribe)
+	if p.OneClick {
+		raw, err := a.store.body(id)
+		if err != nil {
+			return false, err
+		}
+		if verifiedUnsubscribe(raw, p.Unsubscribe) {
+			return true, oneClickUnsubscribe(p.Unsubscribe)
+		}
 	}
-	return true, oneClickUnsubscribe(p.Unsubscribe)
+	return false, a.OpenLink(p.Unsubscribe)
 }
 
 // Snooze archives Inbox messages and returns them to the Inbox at until (Unix
@@ -523,6 +656,16 @@ func (a *App) Unsubscribe(id int64) (bool, error) {
 func (a *App) Snooze(ids []int64, until int64) ([]Moved, error) {
 	if until <= time.Now().Unix() {
 		return nil, errors.New("pick a time in the future")
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	inbox := a.store.roleFolder("inbox")
+	if inbox == "" {
+		return nil, errors.New("this account has no Inbox folder")
+	}
+	if _, err := a.store.locate(ids, inbox); err != nil {
+		return nil, err
 	}
 	mids, err := a.messageIDs(ids)
 	if err != nil {
@@ -541,11 +684,16 @@ func (a *App) Snooze(ids []int64, until int64) ([]Moved, error) {
 	}); err != nil {
 		return nil, err
 	}
-	moved, err := a.Archive(ids, "")
-	if err != nil {
-		a.Unsnooze(ids)
+	moved, err := a.archive(ids, "")
+	byID := make(map[int64]string, len(ids))
+	for i, id := range ids {
+		byID[id] = mids[i]
 	}
-	return moved, err
+	for i := range moved {
+		moved[i].SnoozeKey = byID[moved[i].ID]
+		moved[i].SnoozedUntil = until
+	}
+	return moveResult(moved, err)
 }
 
 // Unsnooze forgets ids' snoozes, for Undo. It leaves the messages where they are.
@@ -562,13 +710,29 @@ func (a *App) Unsnooze(ids []int64) error {
 }
 
 func (a *App) messageIDs(ids []int64) ([]string, error) {
-	var out []string
-	for _, id := range ids {
+	keys, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := a.store.db.Query(`SELECT m.message_id FROM json_each(?) input
+		JOIN messages m ON m.id=input.value ORDER BY input.key`, string(keys))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0, len(ids))
+	for rows.Next() {
 		var mid string
-		if err := a.store.db.QueryRow(`SELECT message_id FROM messages WHERE id=?`, id).Scan(&mid); err != nil {
-			return nil, fmt.Errorf("message %d: %w", id, err)
+		if err := rows.Scan(&mid); err != nil {
+			return nil, err
 		}
 		out = append(out, mid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) != len(ids) {
+		return nil, errors.New("some messages are no longer cached; sync and try again")
 	}
 	return out, nil
 }
@@ -583,7 +747,7 @@ func (a *App) editSnoozed(f func(map[string]int64)) error {
 	}
 	f(c.Snoozed)
 	if a.dir != "" { // tests without a data folder
-		if err := saveConfig(a.dir, c); err != nil {
+		if err := saveStoredConfig(a.dir, &c); err != nil {
 			return err
 		}
 	}
@@ -604,10 +768,10 @@ func (a *App) wakeSnoozed() {
 // from All Mail adds the Inbox label. One no longer in All Mail was deleted
 // meanwhile, so its snooze is simply dropped.
 func (a *App) wake(now int64) error {
-	var due []string
+	due := make(map[string]int64)
 	for mid, t := range a.config().Snoozed {
 		if t <= now {
-			due = append(due, mid)
+			due[mid] = t
 		}
 	}
 	if len(due) == 0 {
@@ -618,13 +782,31 @@ func (a *App) wake(now int64) error {
 		return errors.New("waiting for the first sync to find All Mail and the Inbox")
 	}
 	var woke []string
-	err := a.imap(func(ss *session) error {
-		woke = woke[:0]
+	err := a.imapWrite(func(ss *session) error {
 		if err := ss.open(all); err != nil {
 			return err
 		}
-		for _, mid := range due {
-			d, err := ss.cl.UIDSearch(&imap.SearchCriteria{Header: []imap.SearchCriteriaHeaderField{{Key: "Message-ID", Value: "<" + mid + ">"}}}, nil).Wait()
+		keys := slices.Collect(maps.Keys(due))
+		for chunk := range slices.Chunk(keys, 24) {
+			current := a.config().Snoozed
+			mids := make([]string, 0, len(chunk))
+			var criteria imap.SearchCriteria
+			for _, mid := range chunk {
+				if current[mid] != due[mid] {
+					continue
+				}
+				next := imap.SearchCriteria{Header: []imap.SearchCriteriaHeaderField{{Key: "Message-ID", Value: "<" + mid + ">"}}}
+				if len(mids) == 0 {
+					criteria = next
+				} else {
+					criteria = imap.SearchCriteria{Or: [][2]imap.SearchCriteria{{criteria, next}}}
+				}
+				mids = append(mids, mid)
+			}
+			if len(mids) == 0 {
+				continue
+			}
+			d, err := ss.cl.UIDSearch(&criteria, nil).Wait()
 			if err != nil {
 				return err
 			}
@@ -633,19 +815,21 @@ func (a *App) wake(now int64) error {
 					return err
 				}
 			}
-			woke = append(woke, mid)
+			woke = append(woke, mids...)
 		}
 		return nil
 	})
 	if len(woke) > 0 {
 		if err := a.editSnoozed(func(s map[string]int64) {
 			for _, mid := range woke {
-				delete(s, mid)
+				if s[mid] == due[mid] {
+					delete(s, mid)
+				}
 			}
 		}); err != nil {
 			return err
 		}
-		go a.Sync()
+		go a.syncInbox()
 	}
 	return err
 }
@@ -683,35 +867,63 @@ func (a *App) OpenLink(raw string) error {
 	return windows.ShellExecute(0, nil, p, nil, nil, windows.SW_SHOWNORMAL)
 }
 
-func (a *App) attachment(id int64, i int) (Attachment, error) {
-	raw, err := a.raw(id)
+func (a *App) withAttachment(id int64, i int, use func(Attachment, io.Reader) error) error {
+	if i < 0 {
+		return errors.New("no such attachment")
+	}
+	packed, err := a.store.packedBody(id)
 	if err != nil {
-		return Attachment{}, err
+		return err
 	}
-	p, err := parseMsg(raw)
+	if packed == nil {
+		if _, err := a.parsedMessage(id); err != nil {
+			return err
+		}
+		packed, err = a.store.packedBody(id)
+		if err != nil {
+			return err
+		}
+		if packed == nil {
+			return errors.New("message is no longer cached")
+		}
+	}
+	raw := flate.NewReader(bytes.NewReader(packed))
+	defer raw.Close()
+	at, body, err := selectAttachment(raw, i)
 	if err != nil {
-		return Attachment{}, err
+		return err
 	}
-	if i < 0 || i >= len(p.Attachments) {
-		return Attachment{}, errors.New("no such attachment")
+	return use(at, body)
+}
+
+func writeAttachment(path string, body io.Reader) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".lightmail-attachment-*")
+	if err != nil {
+		return err
 	}
-	return p.Attachments[i], nil
+	defer os.Remove(f.Name())
+	_, writeErr := io.Copy(f, body)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 // SaveAttachment asks where to save attachment i of message id and writes it
 // there. It returns the path, or "" if the user cancelled.
 func (a *App) SaveAttachment(id int64, i int) (string, error) {
-	at, err := a.attachment(id, i)
-	if err != nil {
-		return "", err
-	}
-	path, err := runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{
-		Title: "Save attachment", DefaultDirectory: a.saveDir(), DefaultFilename: safeName(at.Name),
+	var path string
+	err := a.withAttachment(id, i, func(at Attachment, body io.Reader) error {
+		var err error
+		path, err = runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{
+			Title: "Save attachment", DefaultDirectory: a.saveDir(), DefaultFilename: safeName(at.Name),
+		})
+		if err != nil || path == "" {
+			return err
+		}
+		return writeAttachment(path, body)
 	})
-	if err != nil || path == "" {
-		return "", err
-	}
-	return path, os.WriteFile(path, at.data, 0o644)
+	return path, err
 }
 
 // viewable lists the attachment types that may open in their default app:
@@ -736,30 +948,41 @@ func openDir() string { return filepath.Join(os.TempDir(), "lightmail-open") }
 // default app. The file is marked as downloaded from the internet (Mark of the
 // Web), so Office opens it in Protected View and SmartScreen still applies.
 func (a *App) OpenAttachment(id int64, i int) error {
-	at, err := a.attachment(id, i)
-	if err != nil {
-		return err
-	}
-	if !at.Open {
-		return fmt.Errorf("%s could run code when opened, so save it instead", at.Name)
-	}
-	os.MkdirAll(openDir(), 0o700)
-	dir, err := os.MkdirTemp(openDir(), "")
-	if err != nil {
-		return err
-	}
-	path := filepath.Join(dir, safeName(at.Name))
-	if err := os.WriteFile(path, at.data, 0o600); err != nil {
-		return err
-	}
-	if err := os.WriteFile(path+":Zone.Identifier", []byte("[ZoneTransfer]\r\nZoneId=3\r\n"), 0o600); err != nil {
-		return fmt.Errorf("couldn't mark the file as downloaded, so it wasn't opened: %w", err)
-	}
-	p, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return err
-	}
-	return windows.ShellExecute(0, nil, p, nil, nil, windows.SW_SHOWNORMAL)
+	return a.withAttachment(id, i, func(at Attachment, body io.Reader) error {
+		if !at.Open {
+			return fmt.Errorf("%s could run code when opened, so save it instead", at.Name)
+		}
+		if err := os.MkdirAll(openDir(), 0o700); err != nil {
+			return err
+		}
+		dir, err := os.MkdirTemp(openDir(), "")
+		if err != nil {
+			return err
+		}
+		path := filepath.Join(dir, safeName(at.Name))
+		opened := false
+		defer func() {
+			if !opened {
+				os.Remove(path)
+				os.Remove(dir)
+			}
+		}()
+		if err := writeAttachment(path, body); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path+":Zone.Identifier", []byte("[ZoneTransfer]\r\nZoneId=3\r\n"), 0o600); err != nil {
+			return fmt.Errorf("couldn't mark the file as downloaded, so it wasn't opened: %w", err)
+		}
+		p, err := windows.UTF16PtrFromString(path)
+		if err != nil {
+			return err
+		}
+		if err := windows.ShellExecute(0, nil, p, nil, nil, windows.SW_SHOWNORMAL); err != nil {
+			return err
+		}
+		opened = true
+		return nil
+	})
 }
 
 func (a *App) SaveEmail(id int64, images bool) (string, error) {
@@ -767,11 +990,7 @@ func (a *App) SaveEmail(id int64, images bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	raw, err := a.raw(id)
-	if err != nil {
-		return "", err
-	}
-	p, err := parseMsg(raw)
+	p, err := a.parsedMessage(id)
 	if err != nil {
 		return "", err
 	}

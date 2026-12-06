@@ -393,8 +393,14 @@ func TestSyncEmptyMultipart(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		before := dials
 		if err := a.syncAll([]string{"News"}); err != nil {
 			t.Fatalf("pass %d: %v", pass, err)
+		}
+		connections := dials - before
+		if (pass == 0 && (connections < 2 || connections > 4)) ||
+			(pass == 1 && connections != 2) || (pass == 2 && connections != 1) {
+			t.Fatalf("pass %d used %d connections", pass, connections)
 		}
 		if count(s, `SELECT count(*) FROM messages`) != 3 || count(s, `SELECT count(*) FROM messages WHERE has_attachment=-1`) != 0 {
 			t.Fatal("sync lost a message or left metadata unfinished")
@@ -410,9 +416,6 @@ func TestSyncEmptyMultipart(t *testing.T) {
 		if err != nil || !strings.Contains(m.HTML, "Still readable") {
 			t.Fatalf("recovered message is unreadable: %+v %v", m, err)
 		}
-	}
-	if dials != 6 { // One reproduction, two recovering syncs, and one ordinary sync.
-		t.Fatalf("unexpected repeated recovery: %d connections", dials)
 	}
 	if count(s, `SELECT count(*) FROM pending_flags`) != 1 || count(s, `SELECT count(*) FROM messages WHERE flagged=1`) != 1 {
 		t.Fatal("recovery lost a pending flag change")
@@ -476,6 +479,34 @@ func TestRecipientDisplay(t *testing.T) {
 	}
 }
 
+func TestParseIndependentSections(t *testing.T) {
+	raw := strings.Join([]string{
+		"Content-Type: multipart/mixed; boundary=mixed", "",
+		"--mixed", "Content-Type: multipart/alternative; boundary=alt", "",
+		"--alt", "Content-Type: text/plain", "", "Alternative plain",
+		"--alt", "Content-Type: text/html", "", "<p>Alternative HTML</p>",
+		"--alt--",
+		"--mixed", "Content-Type: text/plain", "", "Independent plain",
+		"--mixed", "Content-Type: text/html", "", "<p>Independent HTML</p>",
+		"--mixed--", "",
+	}, "\r\n")
+	m, err := parseMsg([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Alternative HTML", "Independent plain", "Independent HTML"} {
+		if !strings.Contains(m.Text, want) {
+			t.Errorf("text %q is missing %q", m.Text, want)
+		}
+	}
+	if strings.Contains(m.Text, "Alternative plain") {
+		t.Errorf("text includes the unused alternative: %q", m.Text)
+	}
+	if _, err := parseMsg([]byte("Content-Transfer-Encoding: base64\r\n\r\nbad!")); err == nil {
+		t.Error("invalid transfer encoding did not surface a MIME read error")
+	}
+}
+
 func TestUnsubscribe(t *testing.T) {
 	for _, c := range []struct {
 		list, post, link string
@@ -502,6 +533,19 @@ func TestUnsubscribe(t *testing.T) {
 	})}
 	if err := oneClickUnsubscribe("https://x.example/u"); err != nil || body != "POST List-Unsubscribe=One-Click" {
 		t.Errorf("one-click: %q %v", body, err)
+	}
+	requests := 0
+	httpc = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		requests++
+		return &http.Response{
+			StatusCode: http.StatusTemporaryRedirect,
+			Header:     http.Header{"Location": {"https://redirect.example/u"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+			Request:    r,
+		}, nil
+	})}
+	if err := oneClickUnsubscribe("https://x.example/u"); err == nil || requests != 1 {
+		t.Fatalf("redirect should fail after one request, got %d and %v", requests, err)
 	}
 	httpc = old
 	if err := oneClickUnsubscribe("http://127.0.0.1:1/u"); err == nil || !strings.Contains(err.Error(), "private network") {

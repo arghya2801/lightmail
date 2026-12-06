@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"compress/flate"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -22,6 +23,7 @@ type Config struct {
 	Password       string `json:"password,omitempty"`
 	PasswordError  string `json:"passwordError,omitempty"`
 	passwordCipher string
+	cipherPassword string
 	Labels         []string `json:"labels"` // folders to sync
 	SaveDir        string   `json:"saveDir"`
 	SyncMinutes    int      `json:"syncMinutes"`
@@ -86,6 +88,8 @@ func loadConfig(dir string, portable bool) (Config, error) {
 		c.Password, err = unprotectPassword(c.passwordCipher)
 		if err != nil {
 			c.PasswordError = "The saved password cannot be unlocked by this Windows account. Enter your app password again."
+		} else {
+			c.cipherPassword = c.Password
 		}
 	}
 	if b, err := os.ReadFile(filepath.Join(filepath.Dir(dir), "newsletter-reader", "config.json")); err == nil && c.User == "" {
@@ -96,7 +100,7 @@ func loadConfig(dir string, portable bool) (Config, error) {
 		}
 	}
 	if c.Password != "" && (hadPlainPassword || c.passwordCipher == "") {
-		if err := saveConfig(dir, c); err != nil {
+		if err := saveStoredConfig(dir, &c); err != nil {
 			return c, fmt.Errorf("protect saved password: %w", err)
 		}
 	}
@@ -104,19 +108,24 @@ func loadConfig(dir string, portable bool) (Config, error) {
 }
 
 func saveConfig(dir string, c Config) error {
+	return saveStoredConfig(dir, &c)
+}
+
+func saveStoredConfig(dir string, c *Config) error {
 	cipher := c.passwordCipher
-	if c.Password != "" {
+	if c.Password != "" && (cipher == "" || c.Password != c.cipherPassword) {
 		var err error
 		cipher, err = protectPassword(c.Password)
 		if err != nil {
 			return fmt.Errorf("protect password: %w", err)
 		}
 	}
-	c.Password, c.PasswordError = "", ""
+	saved := *c
+	saved.Password, saved.PasswordError = "", ""
 	b, err := json.MarshalIndent(struct {
 		Config
 		ProtectedPassword string `json:"protectedPassword,omitempty"`
-	}{c, cipher}, "", "  ")
+	}{saved, cipher}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -136,7 +145,11 @@ func saveConfig(dir string, c Config) error {
 	if err = f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), filepath.Join(dir, "config.json"))
+	if err := os.Rename(f.Name(), filepath.Join(dir, "config.json")); err != nil {
+		return err
+	}
+	c.passwordCipher, c.cipherPassword = cipher, c.Password
+	return nil
 }
 
 // messages holds only header metadata, so listing a 50k-message folder scans
@@ -144,23 +157,27 @@ func saveConfig(dir string, c Config) error {
 // with two labels in two folders, so message_labels has a row (with that
 // folder's UID) per label. Bodies arrive on demand, compressed raw RFC 822.
 // fts is contentless: it indexes the text without storing a second copy.
-const schema = `
-PRAGMA journal_mode=WAL;
-CREATE TABLE IF NOT EXISTS messages(
-  id INTEGER PRIMARY KEY, message_id TEXT UNIQUE NOT NULL,
+const messagesSchema = `CREATE TABLE IF NOT EXISTS messages(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT UNIQUE NOT NULL,
   from_name TEXT NOT NULL, from_addr TEXT NOT NULL, to_addrs TEXT NOT NULL, subject TEXT NOT NULL,
   date INTEGER NOT NULL, size INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0, flagged INTEGER NOT NULL DEFAULT 0,
   to_recipients TEXT NOT NULL DEFAULT '[]', cc_recipients TEXT NOT NULL DEFAULT '[]', has_attachment INTEGER NOT NULL DEFAULT -1,
-  in_reply_to TEXT NOT NULL DEFAULT '', thread INTEGER NOT NULL DEFAULT 0);
+  in_reply_to TEXT NOT NULL DEFAULT '', thread INTEGER NOT NULL DEFAULT 0);`
+
+const schema = `
+PRAGMA journal_mode=WAL;
+` + messagesSchema + `
 CREATE INDEX IF NOT EXISTS messages_date ON messages(date);
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread);
 CREATE INDEX IF NOT EXISTS messages_reply ON messages(in_reply_to);
+CREATE INDEX IF NOT EXISTS messages_sender ON messages(from_addr);
 CREATE TABLE IF NOT EXISTS bodies(id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, raw BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS message_labels(
   message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, label TEXT NOT NULL, uid INTEGER NOT NULL,
   PRIMARY KEY(message_id, label));
 CREATE INDEX IF NOT EXISTS message_labels_uid ON message_labels(label, uid);
-CREATE TABLE IF NOT EXISTS label_state(label TEXT PRIMARY KEY, uidvalidity INTEGER NOT NULL, last_uid INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS message_labels_label ON message_labels(label, message_id);
+CREATE TABLE IF NOT EXISTS label_state(label TEXT PRIMARY KEY, uidvalidity INTEGER NOT NULL, last_uid INTEGER NOT NULL, modseq TEXT NOT NULL DEFAULT '0');
 CREATE TABLE IF NOT EXISTS folders(name TEXT PRIMARY KEY, role TEXT NOT NULL);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(subject, from_name, from_addr, text, content='', contentless_delete=1);
 CREATE TABLE IF NOT EXISTS pending_flags(
@@ -201,7 +218,7 @@ func (s *Store) changedSince(id int64, mark uint64) bool {
 }
 
 // Versions 2 and 3 migrate in place; older incompatible caches are rebuilt.
-const schemaVersion = 4
+const schemaVersion = 6
 
 func openStore(path string) (*Store, error) {
 	// WAL lets the list read while a sync writes. Pragmas are per connection, so
@@ -212,8 +229,18 @@ func openStore(path string) (*Store, error) {
 		return nil, err
 	}
 	var v, tables int
-	db.QueryRow(`PRAGMA user_version`).Scan(&v)
-	db.QueryRow(`SELECT count(*) FROM sqlite_master`).Scan(&tables)
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if v > schemaVersion {
+		db.Close()
+		return nil, fmt.Errorf("cache schema %d is newer than the supported version %d", v, schemaVersion)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master`).Scan(&tables); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if v == 2 {
 		if err := migrateMetadata(db); err != nil {
 			db.Close()
@@ -226,7 +253,21 @@ func openStore(path string) (*Store, error) {
 			db.Close()
 			return nil, err
 		}
-		v = schemaVersion
+		v = 4
+	}
+	if v == 4 {
+		if err := migrateMessageIDs(db); err != nil {
+			db.Close()
+			return nil, err
+		}
+		v = 5
+	}
+	if v == 5 {
+		if err := migrateModSeq(db); err != nil {
+			db.Close()
+			return nil, err
+		}
+		v = 6
 	}
 	if v != schemaVersion && tables > 0 {
 		db.Close()
@@ -238,6 +279,7 @@ func openStore(path string) (*Store, error) {
 		return openStore(path)
 	}
 	if _, err := db.Exec(schema + fmt.Sprintf("PRAGMA user_version=%d;", schemaVersion)); err != nil {
+		db.Close()
 		return nil, err
 	}
 	return &Store{db: db, touched: map[int64]uint64{}}, nil
@@ -320,6 +362,47 @@ func migrateThreads(db *sql.DB) error {
 	return tx.Commit()
 }
 
+func migrateMessageIDs(db *sql.DB) error {
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+		return err
+	}
+	defer conn.ExecContext(ctx, `PRAGMA foreign_keys=ON`)
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	ddl := strings.Replace(messagesSchema, "messages(", "messages_v5(", 1)
+	if _, err := tx.Exec(ddl + `
+		INSERT INTO messages_v5 SELECT * FROM messages;
+		DROP TABLE messages;
+		ALTER TABLE messages_v5 RENAME TO messages;
+		UPDATE sqlite_sequence SET seq=max(seq, coalesce((SELECT max(thread) FROM messages),0)) WHERE name='messages';
+		PRAGMA user_version=5;`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func migrateModSeq(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`ALTER TABLE label_state ADD COLUMN modseq TEXT NOT NULL DEFAULT '0'; PRAGMA user_version=6;`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 var packers = sync.Pool{New: func() any { w, _ := flate.NewWriter(nil, flate.DefaultCompression); return w }}
 
 func pack(b []byte) []byte {
@@ -328,6 +411,7 @@ func pack(b []byte) []byte {
 	w.Reset(&out)
 	w.Write(b)
 	w.Close()
+	w.Reset(io.Discard)
 	packers.Put(w)
 	return out.Bytes()
 }
@@ -394,11 +478,12 @@ func insertHeader(tx *sql.Tx, m *Msg, label string, uid uint32) error {
 		if _, err := tx.Exec(`INSERT INTO fts(rowid,subject,from_name,from_addr,text) VALUES(?,?,?,?,'')`, id, m.Subject, m.FromName, m.FromAddr); err != nil {
 			return err
 		}
-	} else if err := tx.QueryRow(`SELECT id FROM messages WHERE message_id=?`, m.MessageID).Scan(&id); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`UPDATE messages SET to_recipients=?,cc_recipients=?,has_attachment=CASE WHEN ?=-1 THEN has_attachment ELSE ? END WHERE id=?`, string(to), string(cc), attachment, attachment, id); err != nil {
-		return err
+	} else {
+		if err := tx.QueryRow(`UPDATE messages SET to_recipients=?2,cc_recipients=?3,
+			has_attachment=CASE WHEN ?4=-1 THEN has_attachment ELSE ?4 END
+			WHERE message_id=?1 RETURNING id`, m.MessageID, string(to), string(cc), attachment).Scan(&id); err != nil {
+			return err
+		}
 	}
 	if err := linkThread(tx, id, m.MessageID, m.InReplyTo); err != nil {
 		return err
@@ -419,7 +504,9 @@ func linkThread(tx *sql.Tx, id int64, messageID, inReplyTo string) error {
 	}
 	var parent int64
 	if inReplyTo != "" {
-		tx.QueryRow(`SELECT thread FROM messages WHERE message_id=? AND thread<>0`, inReplyTo).Scan(&parent)
+		if err := tx.QueryRow(`SELECT thread FROM messages WHERE message_id=? AND thread<>0`, inReplyTo).Scan(&parent); err != nil && err != sql.ErrNoRows {
+			return err
+		}
 	}
 	if parent != 0 && parent != t {
 		if _, err := tx.Exec(`UPDATE messages SET thread=? WHERE thread=?`, parent, t); err != nil {
@@ -434,61 +521,86 @@ func linkThread(tx *sql.Tx, id int64, messageID, inReplyTo string) error {
 
 // setBody caches the raw message found at uid in label and indexes its text.
 func (s *Store) setBody(label string, uid uint32, raw []byte) (int64, error) {
-	var id int64
-	var subject, from, address string
-	err := s.db.QueryRow(`SELECT m.id,m.subject,m.from_name,m.from_addr FROM message_labels l JOIN messages m ON m.id=l.message_id
-		WHERE l.label=? AND l.uid=?`, label, uid).Scan(&id, &subject, &from, &address)
-	if err != nil {
-		return 0, err
+	id, _, err := s.setBodyParsed(label, uid, 0, raw)
+	return id, err
+}
+
+func (s *Store) setBodyParsed(label string, uid, validity uint32, raw []byte) (int64, *Msg, error) {
+	m, parseErr := parseMsg(raw)
+	var bodyText string
+	var to, cc []byte
+	if parseErr == nil {
+		bodyText = m.Text
+		to, _ = json.Marshal(m.ToAddrs)
+		cc, _ = json.Marshal(m.CcAddrs)
+	} else {
+		m = nil
 	}
-	m, err := parseMsg(raw)
-	parsed := err == nil
-	if err != nil {
-		m = &Msg{}
-	} // keep raw mail even when its MIME headers cannot be parsed
-	to, _ := json.Marshal(m.ToAddrs)
-	cc, _ := json.Marshal(m.CcAddrs)
+	compressed := pack(raw)
 	tx, err := s.db.Begin()
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer tx.Rollback()
+	var id int64
+	var subject, from, address string
+	err = tx.QueryRow(`SELECT m.id,m.subject,m.from_name,m.from_addr FROM message_labels l JOIN messages m ON m.id=l.message_id
+		WHERE l.label=?1 AND l.uid=?2 AND (?3=0 OR EXISTS(SELECT 1 FROM label_state WHERE label=?1 AND uidvalidity=?3))`,
+		label, uid, validity).Scan(&id, &subject, &from, &address)
+	if err != nil {
+		return 0, nil, err
+	}
 	for _, q := range []struct {
 		sql  string
 		args []any
 	}{
-		{`INSERT OR REPLACE INTO bodies VALUES(?,?)`, []any{id, pack(raw)}},
+		{`INSERT OR REPLACE INTO bodies VALUES(?,?)`, []any{id, compressed}},
 		{`DELETE FROM fts WHERE rowid=?`, []any{id}},
-		{`INSERT INTO fts(rowid,subject,from_name,from_addr,text) VALUES(?,?,?,?,?)`, []any{id, subject, from, address, m.Text}},
+		{`INSERT INTO fts(rowid,subject,from_name,from_addr,text) VALUES(?,?,?,?,?)`, []any{id, subject, from, address, bodyText}},
 	} {
 		if _, err := tx.Exec(q.sql, q.args...); err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 	}
-	if parsed {
+	if m != nil {
 		if _, err := tx.Exec(`UPDATE messages SET to_recipients=?,cc_recipients=?,has_attachment=? WHERE id=?`, string(to), string(cc), len(m.Attachments) > 0, id); err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 	}
-	return id, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, nil, err
+	}
+	return id, m, nil
 }
 
 // body returns the cached raw message, or nil if it hasn't been downloaded.
 func (s *Store) body(id int64) ([]byte, error) {
-	var b []byte
-	err := s.db.QueryRow(`SELECT raw FROM bodies WHERE id=?`, id).Scan(&b)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	if err != nil {
+	b, err := s.packedBody(id)
+	if b == nil || err != nil {
 		return nil, err
 	}
 	return unpack(b)
 }
 
+func (s *Store) packedBody(id int64) ([]byte, error) {
+	var b []byte
+	err := s.db.QueryRow(`SELECT raw FROM bodies WHERE id=?`, id).Scan(&b)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return b, err
+}
+
 // location returns one folder and UID where message id lives on the server.
 func (s *Store) location(id int64) (label string, uid uint32, err error) {
-	err = s.db.QueryRow(`SELECT label,uid FROM message_labels WHERE message_id=? ORDER BY label LIMIT 1`, id).Scan(&label, &uid)
+	label, uid, _, err = s.bodyLocation(id)
+	return
+}
+
+func (s *Store) bodyLocation(id int64) (label string, uid, validity uint32, err error) {
+	err = s.db.QueryRow(`SELECT l.label,l.uid,coalesce(st.uidvalidity,0)
+		FROM message_labels l LEFT JOIN label_state st ON st.label=l.label
+		WHERE l.message_id=? ORDER BY l.label LIMIT 1`, id).Scan(&label, &uid, &validity)
 	if err == sql.ErrNoRows {
 		err = fmt.Errorf("message %d is no longer on the server", id)
 	}
@@ -515,8 +627,18 @@ func (s *Store) labelState(label string) (validity, lastUID uint32) {
 	return
 }
 
+func (s *Store) syncState(label string) (validity, lastUID uint32, modSeq uint64, err error) {
+	err = s.db.QueryRow(`SELECT uidvalidity,last_uid,modseq FROM label_state WHERE label=?`, label).Scan(&validity, &lastUID, &modSeq)
+	if err == sql.ErrNoRows {
+		err = nil
+	}
+	return
+}
+
 func setLabelState(tx *sql.Tx, label string, validity, lastUID uint32) error {
-	_, err := tx.Exec(`INSERT INTO label_state VALUES(?,?,?) ON CONFLICT(label) DO UPDATE SET uidvalidity=excluded.uidvalidity, last_uid=excluded.last_uid`, label, validity, lastUID)
+	_, err := tx.Exec(`INSERT INTO label_state(label,uidvalidity,last_uid) VALUES(?,?,?)
+		ON CONFLICT(label) DO UPDATE SET uidvalidity=excluded.uidvalidity,last_uid=excluded.last_uid,
+		modseq=CASE WHEN uidvalidity=excluded.uidvalidity THEN modseq ELSE '0' END`, label, validity, lastUID)
 	return err
 }
 
@@ -548,59 +670,121 @@ func (s *Store) roleFolder(role string) string {
 // prune drops everything about folders no longer synced (unticked, or gone
 // from the server), then messages left in no folder at all.
 func (s *Store) prune(live []string) error {
-	keep, _ := json.Marshal(live)
+	keep, _ := json.Marshal(append([]string{}, live...))
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	for _, q := range []string{
-		`DELETE FROM message_labels WHERE label NOT IN (SELECT value FROM json_each(?1))`,
-		`DELETE FROM label_state WHERE label NOT IN (SELECT value FROM json_each(?1))`,
-		`DELETE FROM fts WHERE rowid IN (SELECT id FROM messages m WHERE NOT EXISTS(SELECT 1 FROM message_labels l WHERE l.message_id=m.id))`,
-		`DELETE FROM messages WHERE NOT EXISTS(SELECT 1 FROM message_labels l WHERE l.message_id=messages.id)`,
+		`DELETE FROM message_labels WHERE label NOT IN (SELECT value FROM json_each(?))`,
+		`DELETE FROM label_state WHERE label NOT IN (SELECT value FROM json_each(?))`,
 	} {
-		if _, err := s.db.Exec(q, string(keep)); err != nil {
+		if _, err := tx.Exec(q, string(keep)); err != nil {
 			return err
 		}
 	}
-	return nil
+	if _, err := tx.Exec(`
+		DELETE FROM fts WHERE rowid IN (SELECT id FROM messages m WHERE NOT EXISTS(SELECT 1 FROM message_labels l WHERE l.message_id=m.id));
+		DELETE FROM messages WHERE NOT EXISTS(SELECT 1 FROM message_labels l WHERE l.message_id=messages.id);`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 type Query struct {
-	Label   string `json:"label"`
-	Sender  string `json:"sender"`
-	Search  string `json:"search"`
-	Sort    string `json:"sort"`
-	Offset  int    `json:"offset"`
-	Limit   int    `json:"limit"`   // rows wanted; at least pageSize, so a reload can keep everything already shown
-	Threads bool   `json:"threads"` // one row per conversation
+	Label      string `json:"label"`
+	Sender     string `json:"sender"`
+	Search     string `json:"search"`
+	Sort       string `json:"sort"`
+	Offset     int    `json:"offset"`
+	BeforeDate int64  `json:"beforeDate"`
+	BeforeID   int64  `json:"beforeId"`
+	After      *Msg   `json:"after,omitempty"`
+	Limit      int    `json:"limit"`   // rows wanted; at least pageSize, so a reload can keep everything already shown
+	Threads    bool   `json:"threads"` // one row per conversation
 }
 
 // sortCols maps the column names in Query.Sort to SQL; Sort is "col:dir,..."
 // in priority order, e.g. "sender:asc,date:desc". Unknown parts are dropped.
-var sortCols = map[string]string{
-	"date":    "date",
-	"sender":  "coalesce(nullif(from_name,''),from_addr) COLLATE NOCASE",
-	"subject": "subject COLLATE NOCASE",
-	"unread":  "read=0",
-	"star":    "flagged",
+type sortColumn struct {
+	expr  string
+	value func(*Msg) any
 }
 
-func orderBy(sort string) string {
-	var parts []string
+var sortCols = map[string]sortColumn{
+	"date":    {"m.date", func(m *Msg) any { return m.Date }},
+	"sender":  {"coalesce(nullif(m.from_name,''),m.from_addr) COLLATE NOCASE", func(m *Msg) any { return cmp.Or(m.FromName, m.FromAddr) }},
+	"subject": {"m.subject COLLATE NOCASE", func(m *Msg) any { return m.Subject }},
+	"unread":  {"m.read=0", func(m *Msg) any { return !m.Read }},
+	"star":    {"m.flagged", func(m *Msg) any { return m.Flagged }},
+}
+
+type sortKey struct {
+	sortColumn
+	desc bool
+}
+
+func listSort(sort string, grouped bool) []sortKey {
+	var keys []sortKey
 	seen := map[string]bool{}
+	dateDesc := true
 	for _, t := range strings.Split(sort, ",") {
 		col, dir, _ := strings.Cut(t, ":")
-		if sortCols[col] == "" || seen[col] {
+		column, ok := sortCols[col]
+		if !ok || seen[col] {
 			continue
 		}
 		seen[col] = true
-		if dir == "desc" {
-			parts = append(parts, sortCols[col]+" DESC")
-		} else {
-			parts = append(parts, sortCols[col]+" ASC")
+		if grouped && (col == "unread" || col == "star") {
+			column.expr = "r." + strings.TrimPrefix(column.expr, "m.")
+		}
+		desc := dir == "desc"
+		keys = append(keys, sortKey{column, desc})
+		if col == "date" {
+			dateDesc = desc
 		}
 	}
 	if !seen["date"] {
-		parts = append(parts, "date DESC")
+		keys = append(keys, sortKey{sortCols["date"], true})
+	}
+	return append(keys, sortKey{sortColumn{"m.id", func(m *Msg) any { return m.ID }}, dateDesc})
+}
+
+func orderBy(keys []sortKey) string {
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		dir := " ASC"
+		if k.desc {
+			dir = " DESC"
+		}
+		parts = append(parts, k.expr+dir)
 	}
 	return strings.Join(parts, ", ")
+}
+
+func afterRow(keys []sortKey, m *Msg, args []any) (string, []any) {
+	if len(keys) == 2 {
+		op := ">"
+		if keys[0].desc {
+			op = "<"
+		}
+		return "(m.date,m.id)" + op + "(?,?)", append(args, m.Date, m.ID)
+	}
+	var parts []string
+	prefix := ""
+	for _, k := range keys {
+		marker := fmt.Sprintf("?%d", len(args)+1)
+		op := ">"
+		if k.desc {
+			op = "<"
+		}
+		expr := "(" + k.expr + ")"
+		parts = append(parts, prefix+expr+op+marker)
+		prefix += expr + "=" + marker + " AND "
+		args = append(args, k.value(m))
+	}
+	return "(" + strings.Join(parts, " OR ") + ")", args
 }
 
 // ftsQuery turns free text into an FTS5 prefix-AND query that can't syntax-error.
@@ -618,10 +802,14 @@ const live = `EXISTS(SELECT 1 FROM message_labels l LEFT JOIN folders f ON f.nam
 
 // where builds the shared filter for List and Senders. No label means all
 // mail: everything outside Trash and Spam.
-func where(label, sender, search string) (string, []any) {
+func where(label, sender, search string, lookupLabel bool) (string, []any) {
 	w, args := "", []any{}
 	if label != "" {
-		w = "EXISTS(SELECT 1 FROM message_labels l WHERE l.message_id=m.id AND l.label=?)"
+		if lookupLabel {
+			w = "EXISTS(SELECT 1 FROM message_labels l WHERE l.message_id=m.id AND l.label=?)"
+		} else {
+			w = "m.id IN (SELECT message_id FROM message_labels WHERE label=?)"
+		}
 		args = append(args, label)
 	} else {
 		w = live
@@ -655,20 +843,33 @@ func scanMsg(row interface{ Scan(...any) error }, m *Msg, extra ...any) error {
 // threadRows groups the filtered messages by conversation: the newest match
 // stands for each, unread if any match is, starred if any is. Count spans the
 // whole conversation outside Trash and Spam, as in Gmail.
-const threadRows = `SELECT * FROM (SELECT m.id, m.from_name, m.from_addr, m.to_addrs, m.subject, m.date,
-	min(m.read) OVER p read, max(m.flagged) OVER p flagged, m.to_recipients, m.cc_recipients, m.has_attachment, m.thread,
+const threadRows = `SELECT m.id, min(m.read) OVER p read, max(m.flagged) OVER p flagged,
 	row_number() OVER (PARTITION BY m.thread ORDER BY m.date DESC, m.id DESC) rn
-	FROM messages m WHERE %s WINDOW p AS (PARTITION BY m.thread)) m WHERE rn=1`
+	FROM messages m WHERE %s WINDOW p AS (PARTITION BY m.thread)`
 
 func (s *Store) List(q Query) ([]Msg, error) {
-	w, args := where(q.Label, q.Sender, q.Search)
-	from, cols := `messages m WHERE `+w, msgCols
+	keys := listSort(q.Sort, q.Threads)
+	w, args := where(q.Label, q.Sender, q.Search, !q.Threads && keys[0].expr == "m.date")
+	from, cols := `messages m`, msgCols
 	if q.Threads {
-		from = `(` + fmt.Sprintf(threadRows, w) + `) m`
-		cols += `, (SELECT count(*) FROM messages t WHERE t.thread=m.thread AND ` + strings.ReplaceAll(live, "m.id", "t.id") + `)`
+		from += ` JOIN (` + fmt.Sprintf(threadRows, w) + `) r ON r.id=m.id`
+		w = "r.rn=1"
+		cols = `m.id,m.from_name,m.from_addr,m.to_addrs,m.subject,m.date,r.read,r.flagged,m.to_recipients,m.cc_recipients,m.has_attachment>0,
+			(SELECT count(*) FROM messages t WHERE t.thread=m.thread AND ` + strings.ReplaceAll(live, "m.id", "t.id") + `)`
+	}
+	offset := q.Offset
+	after := q.After
+	if (after == nil || after.ID <= 0) && q.BeforeID > 0 && (q.Sort == "" || q.Sort == "date:desc") {
+		after = &Msg{ID: q.BeforeID, Date: q.BeforeDate}
+	}
+	if after != nil && after.ID > 0 {
+		var next string
+		next, args = afterRow(keys, after, args)
+		w += " AND " + next
+		offset = 0
 	}
 	limit := min(max(q.Limit, pageSize), 5000)
-	rows, err := s.db.Query(`SELECT `+cols+` FROM `+from+` ORDER BY `+orderBy(q.Sort)+` LIMIT ? OFFSET ?`, append(args, limit, q.Offset)...)
+	rows, err := s.db.Query(`SELECT `+cols+` FROM `+from+` WHERE `+w+` ORDER BY `+orderBy(keys)+` LIMIT ? OFFSET ?`, append(args, limit, offset)...)
 	if err != nil {
 		return nil, err
 	}
@@ -713,10 +914,10 @@ func (s *Store) Thread(id int64) ([]Msg, error) {
 // row reaches the whole conversation there. A message outside label is left
 // out, since actions take messages out of label.
 func (s *Store) ThreadMembers(ids []int64, label string) ([]int64, error) {
-	w, args := where(label, "", "")
+	w, args := where(label, "", "", true)
 	j, _ := json.Marshal(ids)
 	rows, err := s.db.Query(`SELECT m.id FROM messages m WHERE m.thread IN (SELECT thread FROM messages WHERE id IN (SELECT value FROM json_each(?)))
-		AND `+w+` ORDER BY m.date DESC`, append([]any{string(j)}, args...)...)
+		AND `+w+` ORDER BY m.date DESC, m.id DESC`, append([]any{string(j)}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -740,9 +941,9 @@ type Count struct {
 }
 
 func (s *Store) Senders(label string) ([]Count, error) {
-	w, args := where(label, "", "")
+	w, args := where(label, "", "", false)
 	rows, err := s.db.Query(`SELECT from_addr, max(from_name), count(*), sum(read=0) FROM messages m WHERE `+w+
-		` GROUP BY from_addr ORDER BY 2 COLLATE NOCASE`, args...)
+		` GROUP BY from_addr ORDER BY 2 COLLATE NOCASE, from_addr`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -762,7 +963,7 @@ func (s *Store) Senders(label string) ([]Count, error) {
 func (s *Store) Folders() ([]Folder, error) {
 	rows, err := s.db.Query(`SELECT f.name, f.role, count(m.id), coalesce(sum(m.read=0),0) FROM folders f
 		LEFT JOIN message_labels l ON l.label=f.name LEFT JOIN messages m ON m.id=l.message_id
-		GROUP BY f.name ORDER BY f.name COLLATE NOCASE`)
+		GROUP BY f.name ORDER BY f.name COLLATE NOCASE, f.name`)
 	if err != nil {
 		return nil, err
 	}
@@ -788,20 +989,34 @@ var flagCols = map[string]string{`\Seen`: "read", `\Flagged`: "flagged"}
 
 // setFlag changes read or starred here and queues the change for the server.
 func (s *Store) setFlag(id int64, flag string, value bool) error {
+	return s.setFlags([]int64{id}, flag, value)
+}
+
+func (s *Store) setFlags(ids []int64, flag string, value bool) error {
 	col, ok := flagCols[flag]
 	if !ok {
 		return fmt.Errorf("unknown flag %s", flag)
 	}
-	s.touch(id)
+	if len(ids) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	s.seq++
+	for _, id := range ids {
+		s.touched[id] = s.seq
+	}
+	s.mu.Unlock()
+	j, _ := json.Marshal(ids)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE messages SET `+col+`=? WHERE id=?`, value, id); err != nil {
+	if _, err := tx.Exec(`UPDATE messages SET `+col+`=? WHERE id IN (SELECT value FROM json_each(?))`, value, string(j)); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO pending_flags VALUES(?,?,?) ON CONFLICT DO UPDATE SET value=excluded.value`, id, flag, value); err != nil {
+	if _, err := tx.Exec(`INSERT INTO pending_flags SELECT value,?2,?3 FROM json_each(?1)
+		WHERE true ON CONFLICT DO UPDATE SET value=excluded.value`, string(j), flag, value); err != nil {
 		return err
 	}
 	return tx.Commit()

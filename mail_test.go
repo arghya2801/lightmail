@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
@@ -414,6 +416,7 @@ func TestAttachments(t *testing.T) {
 		"--R\r\nContent-Type: image/png\r\nContent-Id: <chart@x>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw==\r\n" +
 		"--R--\r\n" +
 		"--M\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"Q3 report.pdf\"\r\n\r\n%PDF-1.4\r\n" +
+		"--M\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=notes.txt\r\nContent-Transfer-Encoding: base64\r\n\r\nbm90ZXM=\r\n" +
 		"--M--\r\n"
 	m, err := parseMsg([]byte(raw))
 	if err != nil {
@@ -422,12 +425,74 @@ func TestAttachments(t *testing.T) {
 	if !strings.Contains(m.HTML, `src="data:image/png;base64,iVBORw=="`) {
 		t.Errorf("cid image not inlined: %s", m.HTML)
 	}
-	if len(m.Attachments) != 1 || m.Attachments[0].Name != "Q3 report.pdf" || m.Attachments[0].Type != "application/pdf" ||
-		string(m.Attachments[0].data) != "%PDF-1.4" {
+	if len(m.Attachments) != 2 || m.Attachments[0].Name != "Q3 report.pdf" || m.Attachments[0].Type != "application/pdf" ||
+		m.Attachments[0].Size != len("%PDF-1.4") {
 		t.Errorf("attachments %+v", m.Attachments)
 	}
 	if out := rewrite(m.HTML, proxied, true); !strings.Contains(out, "data:image/png") {
 		t.Errorf("rewrite dropped the inlined image: %s", out)
+	}
+	s := testStore(t)
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := insertHeader(tx, &Msg{MessageID: "attachment@x"}, "INBOX", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.setBody("INBOX", 1, []byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{store: s}
+	for i, want := range []string{"%PDF-1.4", "notes"} {
+		err := a.withAttachment(id, i, func(at Attachment, r io.Reader) error {
+			if at.Name != m.Attachments[i].Name {
+				t.Fatalf("index %d selected %q, want %q", i, at.Name, m.Attachments[i].Name)
+			}
+			b, err := io.ReadAll(r)
+			if string(b) != want {
+				t.Errorf("index %d decoded %q, want %q", i, b, want)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.withAttachment(id, 2, nil); err == nil {
+		t.Fatal("out-of-range attachment was accepted")
+	}
+
+}
+
+func TestAttachmentWriteFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "existing.txt")
+	if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(io.ErrUnexpectedEOF))
+	if err := writeAttachment(path, input); err == nil {
+		t.Fatal("incomplete attachment was written")
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || string(b) != "original" {
+		t.Fatalf("existing file changed: %q, %v", b, err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatalf("temporary file left behind: %v, %v", entries, err)
+	}
+	if err := writeAttachment(path, strings.NewReader("replacement")); err != nil {
+		t.Fatal(err)
+	}
+	b, err = os.ReadFile(path)
+	if err != nil || string(b) != "replacement" {
+		t.Fatalf("attachment was not replaced: %q, %v", b, err)
 	}
 }
 
@@ -483,12 +548,12 @@ func TestSweepImages(t *testing.T) {
 
 func TestOrderBy(t *testing.T) {
 	for in, want := range map[string]string{
-		"":                    "date DESC",
-		"date:asc":            "date ASC",
-		"star:desc,date:desc": "flagged DESC, date DESC",
-		"unread:desc,bogus,unread:asc,subject:asc": "read=0 DESC, subject COLLATE NOCASE ASC, date DESC",
+		"":                    "m.date DESC, m.id DESC",
+		"date:asc":            "m.date ASC, m.id ASC",
+		"star:desc,date:desc": "m.flagged DESC, m.date DESC, m.id DESC",
+		"unread:desc,bogus,unread:asc,subject:asc": "m.read=0 DESC, m.subject COLLATE NOCASE ASC, m.date DESC, m.id DESC",
 	} {
-		if got := orderBy(in); got != want {
+		if got := orderBy(listSort(in, false)); got != want {
 			t.Errorf("orderBy(%q) = %q, want %q", in, got, want)
 		}
 	}

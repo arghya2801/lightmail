@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,11 +20,13 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
+	"github.com/emersion/go-message"
 	"github.com/emersion/go-message/charset"
 	"github.com/emersion/go-message/mail"
 	"golang.org/x/net/html"
@@ -50,19 +53,21 @@ func dial(c Config, opts *imapclient.Options) (*imapclient.Client, error) {
 
 // session is an IMAP connection that remembers which folder is selected.
 type session struct {
-	cl  *imapclient.Client
-	sel string
+	cl       *imapclient.Client
+	sel      string
+	validity uint32
 }
 
 func (s *session) open(box string) error {
 	if s.sel == box {
 		return nil
 	}
-	s.sel = ""
-	if _, err := s.cl.Select(box, nil).Wait(); err != nil {
+	s.sel, s.validity = "", 0
+	sel, err := s.cl.Select(box, nil).Wait()
+	if err != nil {
 		return fmt.Errorf("open folder %q: %w", box, err)
 	}
-	s.sel = box
+	s.sel, s.validity = box, sel.UIDValidity
 	return nil
 }
 
@@ -112,31 +117,35 @@ func defaultSynced(f Folder) bool { return f.Role != "all" && f.Role != "importa
 
 var batch = 500 // var so tests can shrink it
 
-// Gmail can return an unparseable BODYSTRUCTURE for an empty multipart section.
-type bodyStructureError struct {
-	uid imap.UID
-	err error
-}
-
-func (e *bodyStructureError) Error() string { return e.err.Error() }
-func (e *bodyStructureError) Unwrap() error { return e.err }
-
 // syncLabel brings one folder up to date: headers of new messages, then
 // reconcile. Bodies are not fetched here. Commits every `batch` messages so
 // memory stays flat and an interrupted sync resumes.
-func (s *Store) syncLabel(ss *session, label string, progress func(int)) error {
-	ss.sel = ""
-	sel, err := ss.cl.Select(label, nil).Wait()
+func (s *Store) syncLabel(ss *session, label string, progress func(int), redial ...func() (*imapclient.Client, error)) error {
+	ss.sel, ss.validity = "", 0
+	var opts *imap.SelectOptions
+	if ss.cl.Caps().Has(imap.CapCondStore) {
+		opts = &imap.SelectOptions{CondStore: true}
+	}
+	sel, err := ss.cl.Select(label, opts).Wait()
+	if opts != nil && rejectedIMAP(err) {
+		opts = nil
+		sel, err = ss.cl.Select(label, nil).Wait()
+	}
 	if err != nil {
 		return fmt.Errorf("open folder %q: %w", label, err)
 	}
-	ss.sel = label
-	validity, last := s.labelState(label)
-	if validity != sel.UIDValidity { // UIDs were renumbered: start the folder over
-		if _, err := s.db.Exec(`DELETE FROM message_labels WHERE label=?`, label); err != nil {
-			return err
-		}
-		last = 0
+	ss.sel, ss.validity = label, sel.UIDValidity
+	validity, last, checkpoint, err := s.syncState(label)
+	if err != nil {
+		return err
+	}
+	reset := validity != sel.UIDValidity
+	if reset {
+		last, checkpoint = 0, 0
+	}
+	highest := sel.HighestModSeq
+	if opts == nil {
+		highest = 0
 	}
 	type hdr struct {
 		m   *Msg
@@ -151,6 +160,11 @@ func (s *Store) syncLabel(ss *session, label string, progress func(int)) error {
 			return err
 		}
 		defer tx.Rollback()
+		if reset {
+			if _, err := tx.Exec(`DELETE FROM message_labels WHERE label=?`, label); err != nil {
+				return err
+			}
+		}
 		for _, h := range got {
 			if err := insertHeader(tx, h.m, label, h.uid); err != nil {
 				return err
@@ -162,6 +176,7 @@ func (s *Store) syncLabel(ss *session, label string, progress func(int)) error {
 		if err := tx.Commit(); err != nil {
 			return err
 		}
+		reset = false
 		got = got[:0]
 		return nil
 	}
@@ -170,7 +185,7 @@ func (s *Store) syncLabel(ss *session, label string, progress func(int)) error {
 			UID: true, Flags: true, Envelope: true, RFC822Size: true, InternalDate: true,
 		})
 		defer cmd.Close()
-		n := 0
+		n, high := 0, last
 		for fm := cmd.Next(); fm != nil; fm = cmd.Next() {
 			buf, err := fm.Collect()
 			if err != nil {
@@ -179,8 +194,9 @@ func (s *Store) syncLabel(ss *session, label string, progress func(int)) error {
 			if uint32(buf.UID) <= last || buf.Envelope == nil { // "n:*" always returns the newest message
 				continue
 			}
-			last = uint32(buf.UID)
-			got = append(got, hdr{envMsg(buf), last})
+			uid := uint32(buf.UID)
+			high = max(high, uid)
+			got = append(got, hdr{envMsg(buf), uid})
 			if n++; n%batch == 0 {
 				if err := save(); err != nil {
 					return err
@@ -191,57 +207,138 @@ func (s *Store) syncLabel(ss *session, label string, progress func(int)) error {
 		if err := cmd.Close(); err != nil {
 			return err
 		}
+		last = high
 		progress(n)
 	}
 	if err := save(); err != nil {
 		return err
 	}
 	// Fetch attachment metadata separately so malformed structures cannot discard headers.
-	rows, err := s.db.Query(`SELECT l.uid FROM message_labels l JOIN messages m ON m.id=l.message_id WHERE l.label=? AND m.has_attachment=-1`, label)
+	rows, err := s.db.Query(`SELECT l.uid, m.to_addrs<>'' AND m.to_recipients IN ('[]','null') AND m.cc_recipients IN ('[]','null') FROM message_labels l JOIN messages m ON m.id=l.message_id WHERE l.label=? AND m.has_attachment=-1`, label)
 	if err != nil {
 		return err
 	}
 	var missing []imap.UID
+	backfill := make(map[imap.UID]bool)
 	for rows.Next() {
 		var uid imap.UID
-		if err := rows.Scan(&uid); err != nil {
+		var recipients bool
+		if err := rows.Scan(&uid, &recipients); err != nil {
 			rows.Close()
 			return err
 		}
 		missing = append(missing, uid)
+		if recipients {
+			backfill[uid] = true
+		}
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return err
 	}
-	for start := 0; start < len(missing); start += batch {
-		cmd := ss.cl.Fetch(imap.UIDSetNum(missing[start:min(start+batch, len(missing))]...), &imap.FetchOptions{
-			UID: true, Flags: true, Envelope: true, RFC822Size: true, InternalDate: true, BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
+	var fetchMetadata func([]imap.UID) error
+	fetchMetadata = func(uids []imap.UID) error {
+		withEnvelope := slices.ContainsFunc(uids, func(uid imap.UID) bool { return backfill[uid] })
+		cmd := ss.cl.Fetch(imap.UIDSetNum(uids...), &imap.FetchOptions{
+			UID: true, Envelope: withEnvelope, BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
 		})
-		var uid imap.UID
+		type metadata struct {
+			at     bool
+			to, cc string
+		}
+		items := make(map[imap.UID]metadata, len(uids))
 		for fm := cmd.Next(); fm != nil; fm = cmd.Next() {
 			buf, err := fm.Collect()
 			if err != nil {
 				cmd.Close()
 				return err
 			}
-			uid = buf.UID
-			if buf.Envelope != nil && buf.BodyStructure != nil {
-				got = append(got, hdr{envMsg(buf), uint32(buf.UID)})
+			if buf.BodyStructure != nil {
+				m := metadata{at: structureHasAttachment(buf.BodyStructure)}
+				if backfill[buf.UID] && buf.Envelope != nil {
+					recipients := envMsg(buf)
+					to, _ := json.Marshal(recipients.ToAddrs)
+					cc, _ := json.Marshal(recipients.CcAddrs)
+					m.to, m.cc = string(to), string(cc)
+				}
+				items[buf.UID] = m
 			}
 		}
-		if err := cmd.Close(); err != nil {
-			if uid != 0 && strings.Contains(err.Error(), "in body-") {
-				return &bodyStructureError{uid: uid, err: err}
+		err := cmd.Close()
+		if err == nil {
+			tx, err := s.db.Begin()
+			if err != nil {
+				return err
 			}
+			defer tx.Rollback()
+			for uid, m := range items {
+				if _, err := tx.Exec(`UPDATE messages SET has_attachment=?1,
+					to_recipients=coalesce(nullif(?5,''),to_recipients),cc_recipients=coalesce(nullif(?6,''),cc_recipients)
+					WHERE has_attachment=-1 AND id IN
+					(SELECT l.message_id FROM message_labels l JOIN label_state st ON st.label=l.label
+					WHERE l.label=?2 AND l.uid=?3 AND st.uidvalidity=?4)`, m.at, label, uid, sel.UIDValidity, m.to, m.cc); err != nil {
+					return err
+				}
+			}
+			return tx.Commit()
+		}
+		if len(redial) == 0 || !strings.Contains(err.Error(), "in body-") {
 			return err
 		}
-		if err := save(); err != nil {
+		ss.cl.Close()
+		cl, err := redial[0]()
+		if err != nil {
+			return err
+		}
+		ss.cl, ss.sel, ss.validity = cl, "", 0
+		if err := openUIDs(ss, label, sel.UIDValidity); err != nil {
+			return err
+		}
+		if len(uids) == 1 {
+			if err := s.fetchBodies(ss, label, uids); err != nil {
+				return err
+			}
+			_, err := s.db.Exec(`UPDATE messages SET has_attachment=-2
+				WHERE has_attachment=-1 AND id IN
+				(SELECT l.message_id FROM message_labels l JOIN label_state st ON st.label=l.label
+				JOIN bodies b ON b.id=l.message_id WHERE l.label=?1 AND l.uid=?2 AND st.uidvalidity=?3)`,
+				label, uids[0], sel.UIDValidity)
+			return err
+		}
+		mid := len(uids) / 2
+		if err := fetchMetadata(uids[:mid]); err != nil {
+			return err
+		}
+		return fetchMetadata(uids[mid:])
+	}
+	for start := 0; start < len(missing); start += batch {
+		if err := fetchMetadata(missing[start:min(start+batch, len(missing))]); err != nil {
 			return err
 		}
 	}
-	return s.reconcile(ss.cl, label)
+	if highest != 0 && !ss.cl.Caps().Has(imap.CapCondStore) {
+		highest = 0
+	}
+	return s.reconcile(ss.cl, label, sel.UIDValidity, checkpoint, highest)
+}
+
+func structureHasAttachment(structure imap.BodyStructure) bool {
+	var found bool
+	structure.Walk(func(_ []int, part imap.BodyStructure) bool {
+		if found {
+			return false
+		}
+		if p, ok := part.(*imap.BodyStructureSinglePart); ok {
+			if p.ID != "" && strings.HasPrefix(p.MediaType(), "image/") {
+				return true
+			}
+			d := p.Disposition()
+			found = (d != nil && strings.EqualFold(d.Value, "attachment")) || p.Filename() != "" || !strings.HasPrefix(p.MediaType(), "text/")
+		}
+		return !found
+	})
+	return found
 }
 
 func envMsg(buf *imapclient.FetchMessageBuffer) *Msg {
@@ -250,18 +347,7 @@ func envMsg(buf *imapclient.FetchMessageBuffer) *Msg {
 		Read: slices.Contains(buf.Flags, imap.FlagSeen), Flagged: slices.Contains(buf.Flags, imap.FlagFlagged),
 		attachmentUnknown: buf.BodyStructure == nil}
 	if buf.BodyStructure != nil {
-		buf.BodyStructure.Walk(func(_ []int, part imap.BodyStructure) bool {
-			if p, ok := part.(*imap.BodyStructureSinglePart); ok {
-				if p.ID != "" && strings.HasPrefix(p.MediaType(), "image/") {
-					return true
-				}
-				d := p.Disposition()
-				if (d != nil && strings.EqualFold(d.Value, "attachment")) || p.Filename() != "" || !strings.HasPrefix(p.MediaType(), "text/") {
-					m.HasAttachment = true
-				}
-			}
-			return true
-		})
+		m.HasAttachment = structureHasAttachment(buf.BodyStructure)
 	}
 	m.Date = e.Date.Unix()
 	if e.Date.IsZero() {
@@ -313,8 +399,7 @@ func synthID(m *Msg) string {
 // reconcile makes the folder's local rows match the server: rows whose UID
 // is gone (archived, deleted, moved elsewhere) are dropped, and read/starred
 // follow the server unless a local change is still waiting to be pushed.
-// Three SEARCHes return bare UID lists, cheap even for 50k messages.
-func (s *Store) reconcile(cl *imapclient.Client, label string) error {
+func (s *Store) reconcile(cl *imapclient.Client, label string, validity uint32, checkpoint, highest uint64) error {
 	since := s.mark() // before asking, so anything done here meanwhile is newer than the answer
 	search := func(c *imap.SearchCriteria) (map[uint32]bool, error) {
 		d, err := cl.UIDSearch(c, nil).Wait()
@@ -331,6 +416,22 @@ func (s *Store) reconcile(cl *imapclient.Client, label string) error {
 	if err != nil {
 		return err
 	}
+	if checkpoint != 0 && highest >= checkpoint {
+		delta := map[uint32][]imap.Flag{}
+		if highest > checkpoint {
+			delta, err = changedFlags(cl, checkpoint)
+		}
+		if err == nil && delta != nil {
+			return s.matchFlags(label, validity, all, func(uid uint32) (read, starred, known bool) {
+				flags, known := delta[uid]
+				return slices.Contains(flags, imap.FlagSeen), slices.Contains(flags, imap.FlagFlagged), known
+			}, since, highest, false)
+		}
+		if err != nil && !rejectedIMAP(err) {
+			return err
+		}
+		highest = 0
+	}
 	unseen, err := search(&imap.SearchCriteria{NotFlag: []imap.Flag{imap.FlagSeen}})
 	if err != nil {
 		return err
@@ -339,19 +440,83 @@ func (s *Store) reconcile(cl *imapclient.Client, label string) error {
 	if err != nil {
 		return err
 	}
-	return s.match(label, all, unseen, flagged, since)
+	return s.matchFlags(label, validity, all, fullFlags(unseen, flagged), since, highest, true)
+}
+
+func rejectedIMAP(err error) bool {
+	var response *imap.Error
+	return errors.As(err, &response) && (response.Type == imap.StatusResponseTypeBad || response.Type == imap.StatusResponseTypeNo)
+}
+
+func changedFlags(cl *imapclient.Client, checkpoint uint64) (map[uint32][]imap.Flag, error) {
+	cmd := cl.Fetch(imap.UIDSet{{Start: 1, Stop: 0}}, &imap.FetchOptions{UID: true, Flags: true, ModSeq: true, ChangedSince: checkpoint})
+	changed := make(map[uint32][]imap.Flag)
+	valid := true
+	for fm := cmd.Next(); fm != nil; fm = cmd.Next() {
+		var uid uint32
+		var modSeq uint64
+		var flags []imap.Flag
+		var hasFlags bool
+		for item := fm.Next(); item != nil; item = fm.Next() {
+			switch v := item.(type) {
+			case imapclient.FetchItemDataUID:
+				uid = uint32(v.UID)
+			case imapclient.FetchItemDataModSeq:
+				modSeq = v.ModSeq
+			case imapclient.FetchItemDataFlags:
+				flags, hasFlags = v.Flags, true
+			}
+		}
+		if uid == 0 || modSeq <= checkpoint || !hasFlags {
+			valid = false
+			continue
+		}
+		changed[uid] = flags
+	}
+	if err := cmd.Close(); err != nil {
+		return nil, err
+	}
+	if !valid {
+		return nil, nil
+	}
+	return changed, nil
+}
+
+func fullFlags(unseen, flagged map[uint32]bool) func(uint32) (bool, bool, bool) {
+	return func(uid uint32) (read, starred, known bool) {
+		return !unseen[uid], flagged[uid], true
+	}
 }
 
 // match applies what the server said about label's UIDs to the cache. A
 // message changed here after since (moved, undone, read, starred, pushed) is
 // left alone: the server answered before that change, and the next sync sees it.
 func (s *Store) match(label string, all, unseen, flagged map[uint32]bool, since uint64) error {
+	return s.matchFlags(label, 0, all, fullFlags(unseen, flagged), since, 0, true)
+}
+
+func (s *Store) matchFlags(label string, validity uint32, all map[uint32]bool, flags func(uint32) (bool, bool, bool), since, highest uint64, full bool) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if validity != 0 {
+		var current uint32
+		err := tx.QueryRow(`SELECT uidvalidity FROM label_state WHERE label=?`, label).Scan(&current)
+		if err != nil {
+			return err
+		}
+		if validity != current {
+			return fmt.Errorf("UID validity changed for %q during sync", label)
+		}
+	}
 	type row struct {
 		uid                    uint32
 		id                     int64
 		read, flagged, pending bool
 	}
-	rows, err := s.db.Query(`SELECT l.uid, m.id, m.read, m.flagged, EXISTS(SELECT 1 FROM pending_flags p WHERE p.message_id=m.id)
+	rows, err := tx.Query(`SELECT l.uid, m.id, m.read, m.flagged, EXISTS(SELECT 1 FROM pending_flags p WHERE p.message_id=m.id)
 		FROM message_labels l JOIN messages m ON m.id=l.message_id WHERE l.label=?`, label)
 	if err != nil {
 		return err
@@ -365,26 +530,41 @@ func (s *Store) match(label string, all, unseen, flagged map[uint32]bool, since 
 		}
 		local = append(local, r)
 	}
+	err = rows.Err()
 	rows.Close()
-
-	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+
 	// Checked inside the transaction: a change touches before it writes, and
 	// can't write until this commits, so none slips between check and update.
+	advance := true
 	for _, r := range local {
+		read, starred, known := flags(r.uid)
+		different := known && (r.read != read || r.flagged != starred)
 		if s.changedSince(r.id, since) {
+			if all[r.uid] && known {
+				advance = false
+			}
 			continue
 		}
 		switch {
 		case !all[r.uid]:
 			_, err = tx.Exec(`DELETE FROM message_labels WHERE label=? AND uid=?`, label, r.uid)
-		case !r.pending && (r.read == unseen[r.uid] || r.flagged != flagged[r.uid]):
-			_, err = tx.Exec(`UPDATE messages SET read=?, flagged=? WHERE id=?`, !unseen[r.uid], flagged[r.uid], r.id)
+		case different && r.pending:
+			advance = false
+		case different:
+			_, err = tx.Exec(`UPDATE messages SET read=?, flagged=? WHERE id=?`, read, starred, r.id)
 		}
 		if err != nil {
+			return err
+		}
+	}
+	if validity != 0 && (advance || full) {
+		if !advance {
+			highest = 0
+		}
+		if _, err := tx.Exec(`UPDATE label_state SET modseq=? WHERE label=?`, fmt.Sprint(highest), label); err != nil {
 			return err
 		}
 	}
@@ -396,42 +576,73 @@ func (s *Store) fetchBodies(ss *session, label string, uids []imap.UID) error {
 	if len(uids) == 0 {
 		return nil
 	}
-	if err := ss.open(label); err != nil {
+	if err := s.openCached(ss, label); err != nil {
 		return err
 	}
+	_, _, err := s.readBodies(ss, label, uids)
+	return err
+}
+
+func (s *Store) fetchBody(ss *session, label string, uid, validity uint32) ([]byte, *Msg, error) {
+	if err := openUIDs(ss, label, validity); err != nil {
+		return nil, nil, err
+	}
+	raw, parsed, err := s.readBodies(ss, label, []imap.UID{imap.UID(uid)})
+	if err == nil && raw == nil {
+		err = errors.New("message is no longer on the server")
+	}
+	return raw, parsed, err
+}
+
+func (s *Store) readBodies(ss *session, label string, uids []imap.UID) ([]byte, *Msg, error) {
 	sec := &imap.FetchItemBodySection{Peek: true}
-	cmd := ss.cl.Fetch(imap.UIDSetNum(uids...), &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{sec}})
+	uidSet := imap.UIDSetNum(uids...)
+	cmd := ss.cl.Fetch(uidSet, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{sec}})
 	defer cmd.Close()
+	var raw []byte
+	var parsed *Msg
 	for fm := cmd.Next(); fm != nil; fm = cmd.Next() {
 		buf, err := fm.Collect()
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		if raw := buf.FindBodySection(sec); raw != nil {
-			if _, err := s.setBody(label, uint32(buf.UID), raw); err != nil {
-				return err
+		if body := buf.FindBodySection(sec); body != nil && uidSet.Contains(buf.UID) {
+			_, m, err := s.setBodyParsed(label, uint32(buf.UID), ss.validity, body)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(uids) == 1 {
+				raw, parsed = body, m
 			}
 		}
 	}
-	return cmd.Close()
+	return raw, parsed, cmd.Close()
 }
 
 // prefetch is how many of the newest Inbox messages get their bodies
 // downloaded after a sync, so the common case opens without a round trip.
-const prefetch, prefetchMax = 200, 2 << 20
+const prefetch, prefetchMax, prefetchBudget = 200, 2 << 20, 32 << 20
 
 func (s *Store) missingBodies(label string) ([]imap.UID, error) {
-	rows, err := s.db.Query(`SELECT l.uid FROM message_labels l JOIN messages m ON m.id=l.message_id
-		WHERE l.label=? AND m.size<? AND NOT EXISTS(SELECT 1 FROM bodies b WHERE b.id=m.id)
-		ORDER BY m.date DESC LIMIT ?`, label, prefetchMax, prefetch)
+	rows, err := s.db.Query(`SELECT l.uid, m.size FROM message_labels l JOIN messages m ON m.id=l.message_id
+		WHERE l.label=? AND m.size>0 AND m.size<? AND NOT EXISTS(SELECT 1 FROM bodies b WHERE b.id=m.id)
+		ORDER BY m.date DESC, l.uid DESC LIMIT ?`, label, prefetchMax, prefetch)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []imap.UID
+	var total int64
 	for rows.Next() {
 		var u uint32
-		rows.Scan(&u)
+		var size int64
+		if err := rows.Scan(&u, &size); err != nil {
+			return nil, err
+		}
+		total += size
+		if total > prefetchBudget {
+			break
+		}
 		out = append(out, imap.UID(u))
 	}
 	return out, rows.Err()
@@ -446,9 +657,10 @@ func (s *Store) pushFlags(ss *session) error {
 		flag, label string
 		value       bool
 		uid         uint32
+		validity    uint32
 	}
-	rows, err := s.db.Query(`SELECT p.message_id, p.flag, p.value, l.label, l.uid FROM pending_flags p
-		JOIN message_labels l ON l.message_id=p.message_id
+	rows, err := s.db.Query(`SELECT p.message_id, p.flag, p.value, l.label, l.uid, COALESCE(st.uidvalidity, 0) FROM pending_flags p
+		JOIN message_labels l ON l.message_id=p.message_id LEFT JOIN label_state st ON st.label=l.label
 		WHERE l.label=(SELECT min(label) FROM message_labels WHERE message_id=p.message_id) ORDER BY l.label`)
 	if err != nil {
 		return err
@@ -456,16 +668,22 @@ func (s *Store) pushFlags(ss *session) error {
 	var items []item
 	for rows.Next() {
 		var it item
-		if err := rows.Scan(&it.id, &it.flag, &it.value, &it.label, &it.uid); err != nil {
+		if err := rows.Scan(&it.id, &it.flag, &it.value, &it.label, &it.uid, &it.validity); err != nil {
 			rows.Close()
 			return err
 		}
 		items = append(items, it)
 	}
+	err = rows.Err()
 	rows.Close()
+	if err != nil {
+		return err
+	}
+	var failed error
 	for _, it := range items {
-		if err := ss.open(it.label); err != nil {
-			return err
+		if err := openUIDs(ss, it.label, it.validity); err != nil {
+			failed = errors.Join(failed, err)
+			continue
 		}
 		op := imap.StoreFlagsDel
 		if it.value {
@@ -473,15 +691,16 @@ func (s *Store) pushFlags(ss *session) error {
 		}
 		store := &imap.StoreFlags{Op: op, Silent: true, Flags: []imap.Flag{imap.Flag(it.flag)}}
 		if err := ss.cl.Store(imap.UIDSetNum(imap.UID(it.uid)), store, nil).Close(); err != nil {
-			return err
+			failed = errors.Join(failed, err)
+			continue
 		}
 		s.touch(it.id) // the server changed after any reconcile already asking it
 		// Only if unchanged: a toggle made during the push stays queued.
 		if _, err := s.db.Exec(`DELETE FROM pending_flags WHERE message_id=? AND flag=? AND value=?`, it.id, it.flag, it.value); err != nil {
-			return err
+			failed = errors.Join(failed, err)
 		}
 	}
-	return nil
+	return failed
 }
 
 type Attachment struct {
@@ -489,18 +708,19 @@ type Attachment struct {
 	Type string `json:"type"`
 	Size int    `json:"size"`
 	Open bool   `json:"open"` // safe to hand to its default app; see canOpen
-	data []byte
 }
+
+var cidRef = regexp.MustCompile(`(?i)cid:[^\s"'<>(),]+`)
 
 // parseMsg reads a raw message: headers, the HTML to show (plain text wrapped
 // in <pre> if there is no HTML part, cid: images inlined as data URIs), its
 // visible text for search, and its attachments, in a stable order.
 func parseMsg(raw []byte) (*Msg, error) {
-	mr, err := mail.CreateReader(bytes.NewReader(raw))
-	if mr == nil {
+	entity, err := message.Read(bytes.NewReader(raw))
+	if err != nil {
 		return nil, err
 	}
-	h := mr.Header
+	h := mail.Header{Header: entity.Header}
 	m := &Msg{}
 	m.Subject, _ = h.Subject()
 	if d, err := h.Date(); err == nil {
@@ -528,64 +748,125 @@ func parseMsg(raw []byte) (*Msg, error) {
 	}
 	m.Unsubscribe, m.OneClick = unsubscribeLink(h.Get("List-Unsubscribe"), h.Get("List-Unsubscribe-Post"))
 
-	var htmlBody, plain string
-	cids := map[string]string{} // Content-ID -> data: URI
-	for {
-		p, err := mr.NextPart()
-		if err == io.EOF || (err != nil && p == nil) {
-			break
-		}
-		b, _ := io.ReadAll(p.Body)
-		var ct, name string
-		var ph interface{ Get(string) string }
-		switch h := p.Header.(type) {
-		case *mail.AttachmentHeader:
-			ct, _, _ = h.ContentType()
-			name, _ = h.Filename()
-			ph = h
-		case *mail.InlineHeader:
-			var params map[string]string
-			ct, params, _ = h.ContentType()
-			name = params["name"]
-			ph = h
-			if ct == "text/html" && htmlBody == "" {
-				htmlBody = string(b)
-				continue
+	cids := map[string]string{}
+	htmlBody, err := readMIMEParts(entity, func(part *message.Entity) (string, error) {
+		at, cid := mimeAttachment(part)
+		if at.Name != "" {
+			size, err := io.Copy(io.Discard, part.Body)
+			if err != nil {
+				return "", err
 			}
-			if ct == "text/plain" && plain == "" {
-				plain = string(b)
-				continue
-			}
-			if strings.HasPrefix(ct, "text/") && name == "" { // a second body part, e.g. a footer
-				continue
-			}
-		default:
-			continue
+			at.Size = int(size)
+			m.Attachments = append(m.Attachments, at)
+			return "", nil
 		}
-		if id := strings.Trim(ph.Get("Content-Id"), "<> "); id != "" && strings.HasPrefix(ct, "image/") {
-			cids[id] = "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(b)
-			continue
+		b, err := io.ReadAll(part.Body)
+		if err != nil {
+			return "", err
 		}
-		if name == "" {
-			name = "attachment"
+		if cid != "" {
+			cids[cid] = "data:" + at.Type + ";base64," + base64.StdEncoding.EncodeToString(b)
+			return "", nil
 		}
-		m.Attachments = append(m.Attachments, Attachment{Name: name, Type: ct, Size: len(b), Open: canOpen(name), data: b})
+		if at.Type == "text/plain" {
+			return `<pre style="white-space:pre-wrap;font:inherit">` + html.EscapeString(string(b)) + `</pre>`, nil
+		}
+		return string(b), nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read MIME body: %w", err)
 	}
-	if htmlBody == "" {
-		htmlBody = `<pre style="white-space:pre-wrap;font:inherit">` + html.EscapeString(plain) + `</pre>`
-	}
-	for id, uri := range cids {
-		htmlBody = strings.ReplaceAll(htmlBody, "cid:"+id, uri)
-	}
-	m.HTML = htmlBody
-	m.Text = htmlText(htmlBody)
+	m.HTML = cidRef.ReplaceAllStringFunc(htmlBody, func(ref string) string {
+		id, err := url.PathUnescape(ref[4:])
+		if err != nil {
+			return ref
+		}
+		return cmp.Or(cids[id], ref)
+	})
+	m.Text = htmlText(m.HTML)
 	return m, nil
 }
 
-// unsubscribeLink picks a List-Unsubscribe target (RFC 2369): the first web
-// link, else the first mail link. oneClick says the sender takes a bare POST
-// to an https link instead of a visit (RFC 8058).
-// ponytail: trusts the header without checking its DKIM signature, as RFC 8058 asks; the POST is user-initiated and public-only.
+func readMIMEParts(part *message.Entity, visit func(*message.Entity) (string, error)) (string, error) {
+	mr := part.MultipartReader()
+	if mr == nil {
+		return visit(part)
+	}
+	var sections []string
+	for {
+		p, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		section, err := readMIMEParts(p, visit)
+		if err != nil {
+			return "", err
+		}
+		if section != "" {
+			sections = append(sections, section)
+		}
+	}
+	ct, _, _ := part.Header.ContentType()
+	if ct == "multipart/alternative" && len(sections) > 0 {
+		return sections[len(sections)-1], nil
+	}
+	return strings.Join(sections, "\n"), nil
+}
+
+func mimeAttachment(part *message.Entity) (Attachment, string) {
+	ct, params, _ := part.Header.ContentType()
+	disp, disposition, _ := part.Header.ContentDisposition()
+	name := cmp.Or(disposition["filename"], params["name"])
+	at := Attachment{Type: ct}
+	if disp != "attachment" {
+		if name == "" && (ct == "text/html" || ct == "text/plain") {
+			return at, ""
+		}
+		if cid := strings.Trim(part.Header.Get("Content-Id"), "<> "); cid != "" && strings.HasPrefix(ct, "image/") {
+			return at, cid
+		}
+	}
+	at.Name = cmp.Or(name, "attachment")
+	at.Open = canOpen(at.Name)
+	return at, ""
+}
+
+func selectAttachment(raw io.Reader, index int) (Attachment, io.Reader, error) {
+	missing := errors.New("no such attachment")
+	if index < 0 {
+		return Attachment{}, nil, missing
+	}
+	entity, err := message.Read(raw)
+	if err != nil {
+		return Attachment{}, nil, err
+	}
+	var selected Attachment
+	var body io.Reader
+	found := errors.New("attachment selected")
+	_, err = readMIMEParts(entity, func(part *message.Entity) (string, error) {
+		at, _ := mimeAttachment(part)
+		if at.Name != "" {
+			if index == 0 {
+				selected, body = at, part.Body
+				return "", found
+			}
+			index--
+		}
+		return "", nil
+	})
+	if err == found {
+		return selected, body, nil
+	}
+	if err == nil {
+		err = missing
+	}
+	return Attachment{}, nil, err
+}
+
+// unsubscribeLink picks the first web link, falling back to a mail link.
 func unsubscribeLink(list, post string) (link string, oneClick bool) {
 	for rest := list; ; {
 		_, after, ok := strings.Cut(rest, "<")
@@ -617,13 +898,15 @@ func oneClickUnsubscribe(u string) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := httpc.Do(req)
+	client := *httpc
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("the sender's server answered %s", resp.Status)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("the sender's server answered %d", resp.StatusCode)
 	}
 	return nil
 }
@@ -662,7 +945,7 @@ const csp = `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'
 func rewrite(src string, imgSrc func(u string) string, images bool) string {
 	doc, err := html.Parse(strings.NewReader(src))
 	if err != nil {
-		return src
+		return ""
 	}
 	// Responsive mail hides its mobile images and shows them from a media query.
 	unhidable := strings.Contains(src, "@media")
@@ -725,7 +1008,9 @@ func rewrite(src string, imgSrc func(u string) string, images bool) string {
 		head.InsertBefore(meta, head.FirstChild)
 	}
 	var b strings.Builder
-	html.Render(&b, doc)
+	if err := html.Render(&b, doc); err != nil {
+		return ""
+	}
 	return b.String()
 }
 
@@ -833,25 +1118,60 @@ func imageType(body []byte) (string, error) {
 // imageTTL is how long a cached image survives without being shown.
 const imageTTL = 30 * 24 * time.Hour
 
+const maxImageSize = 10 << 20
+const imageCacheBudget = 256 << 20
+
+type imageDownload struct {
+	done  chan struct{}
+	body  []byte
+	ctype string
+	err   error
+}
+
+var imageDownloads = struct {
+	sync.Mutex
+	active map[string]*imageDownload
+}{active: map[string]*imageDownload{}}
+
+var imageCacheMu sync.Mutex
+
 // fetchImage returns an image from the disk cache, downloading it once. A hit
 // renews the file's time, which is what sweepImages goes by.
-func fetchImage(dir, u string) (body []byte, ctype string, err error) {
+func fetchImage(dir, u string) ([]byte, string, error) {
 	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
 		return nil, "", errors.New("bad image url")
 	}
 	sum := sha256.Sum256([]byte(u))
 	path := filepath.Join(dir, "img", hex.EncodeToString(sum[:]))
-	if b, err := os.ReadFile(path); err == nil {
-		if _, body, ok := bytes.Cut(b, []byte{'\n'}); ok {
-			ctype, err := imageType(body)
-			if err != nil {
-				os.Remove(path)
-				return nil, "", err
+	imageDownloads.Lock()
+	if active := imageDownloads.active[path]; active != nil {
+		imageDownloads.Unlock()
+		<-active.done
+		return active.body, active.ctype, active.err
+	}
+	download := &imageDownload{done: make(chan struct{})}
+	imageDownloads.active[path] = download
+	imageDownloads.Unlock()
+	download.body, download.ctype, download.err = readImage(dir, path, u)
+	imageDownloads.Lock()
+	delete(imageDownloads.active, path)
+	close(download.done)
+	imageDownloads.Unlock()
+	return download.body, download.ctype, download.err
+}
+
+func readImage(dir, path, u string) (body []byte, ctype string, err error) {
+	if f, err := os.Open(path); err == nil {
+		b, readErr := io.ReadAll(io.LimitReader(f, maxImageSize+513))
+		f.Close()
+		if header, cached, ok := bytes.Cut(b, []byte{'\n'}); readErr == nil && ok && len(header) <= 512 && len(cached) <= maxImageSize {
+			if ctype, err := imageType(cached); err == nil {
+				now := time.Now()
+				os.Chtimes(path, now, now)
+				return cached, ctype, nil
 			}
-			now := time.Now()
-			os.Chtimes(path, now, now)
-			return body, ctype, nil
 		}
+		os.Remove(path)
 	}
 	req, err := http.NewRequest("GET", u, nil)
 	if err != nil { // mail is full of malformed URLs
@@ -866,28 +1186,71 @@ func fetchImage(dir, u string) (body []byte, ctype string, err error) {
 	if resp.StatusCode != 200 {
 		return nil, "", fmt.Errorf("image %s: %s", u, resp.Status)
 	}
-	body, err = io.ReadAll(io.LimitReader(resp.Body, (10<<20)+1))
+	body, err = io.ReadAll(io.LimitReader(resp.Body, maxImageSize+1))
 	if err != nil {
 		return nil, "", err
 	}
-	if len(body) > 10<<20 {
+	if len(body) > maxImageSize {
 		return nil, "", errors.New("image exceeds 10 MB")
 	}
 	ctype, err = imageType(body)
 	if err != nil {
 		return nil, "", err
 	}
-	os.WriteFile(path, append([]byte(ctype+"\n"), body...), 0o644)
+	f, err := os.CreateTemp(filepath.Dir(path), ".download-*")
+	if err == nil {
+		defer os.Remove(f.Name())
+		_, writeErr := f.Write(append([]byte(ctype+"\n"), body...))
+		closeErr := f.Close()
+		if writeErr == nil && closeErr == nil {
+			imageCacheMu.Lock()
+			if os.Rename(f.Name(), path) == nil {
+				trimImages(dir, imageTTL)
+			}
+			imageCacheMu.Unlock()
+		}
+	}
 	return body, ctype, nil
 }
 
 // sweepImages deletes cached images not shown for longer than ttl. One the
 // WebView still holds is simply downloaded again if it's ever asked for.
 func sweepImages(dir string, ttl time.Duration) {
-	ents, _ := os.ReadDir(filepath.Join(dir, "img"))
+	imageCacheMu.Lock()
+	defer imageCacheMu.Unlock()
+	trimImages(dir, ttl)
+}
+
+func trimImages(dir string, ttl time.Duration) {
+	imgDir := filepath.Join(dir, "img")
+	ents, _ := os.ReadDir(imgDir)
+	var cached []os.FileInfo
+	var total int64
 	for _, e := range ents {
-		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > ttl {
-			os.Remove(filepath.Join(dir, "img", e.Name()))
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if time.Since(info.ModTime()) > ttl {
+			if os.Remove(filepath.Join(imgDir, e.Name())) == nil {
+				continue
+			}
+		}
+		if !strings.HasPrefix(e.Name(), ".download-") {
+			cached = append(cached, info)
+			total += info.Size()
+		}
+	}
+	if total <= imageCacheBudget {
+		return
+	}
+	slices.SortFunc(cached, func(a, b os.FileInfo) int { return a.ModTime().Compare(b.ModTime()) })
+	for _, info := range cached {
+		if os.Remove(filepath.Join(imgDir, info.Name())) == nil {
+			total -= info.Size()
+		}
+		if total <= imageCacheBudget {
+			break
 		}
 	}
 }
