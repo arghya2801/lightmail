@@ -1,4 +1,5 @@
 <script>
+  import { onDestroy } from 'svelte'
   import { OpenLink } from '../wailsjs/go/main/App'
 
   // actions: [{ label, key, run }] for this message, built by App so the bulk panel shares them.
@@ -23,6 +24,13 @@
   // settled is the body size fit left behind: a resize back to it is fit's own doing, and
   // refitting on it loops forever on mail whose layout depends on the pane's scrollbar.
   let settled = ''
+  let observer
+  let fitFrame
+  onDestroy(() => { observer?.disconnect(); cancelAnimationFrame(fitFrame) })
+  function scheduleFit() {
+    cancelAnimationFrame(fitFrame)
+    fitFrame = requestAnimationFrame(fit)
+  }
   const size = (b) => `${b.offsetWidth}x${b.offsetHeight}`
   function fit() {
     const el = frame?.contentDocument?.documentElement
@@ -58,7 +66,10 @@
   function loaded() {
     const doc = frame.contentDocument
     fit()
-    new ResizeObserver(() => size(doc.body) !== settled && fit()).observe(doc.body)
+    observer?.disconnect()
+    cancelAnimationFrame(fitFrame)
+    observer = new ResizeObserver(() => size(doc.body) !== settled && scheduleFit())
+    observer.observe(doc.body)
     doc.addEventListener('wheel', onwheel, { passive: false })
     doc.addEventListener('click', (e) => {
       const a = e.target.closest?.('a')

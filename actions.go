@@ -12,15 +12,20 @@ import (
 // Moved records one message that changed folders, enough to undo it.
 // From is "" when a label was added (a copy) rather than moved.
 type Moved struct {
-	ID   int64  `json:"id"`
-	From string `json:"from"`
-	To   string `json:"to"`
-	UID  uint32 `json:"uid"` // in To; 0 if the server didn't say (no UIDPLUS), which rules out undo
+	ID           int64  `json:"id"`
+	From         string `json:"from"`
+	To           string `json:"to"`
+	UID          uint32 `json:"uid"` // in To; 0 if the server didn't say (no UIDPLUS), which rules out undo
+	Validity     uint32 `json:"validity"`
+	Error        string `json:"error,omitempty"`
+	SnoozeKey    string `json:"snoozeKey,omitempty"`
+	SnoozedUntil int64  `json:"snoozedUntil,omitempty"`
 }
 
 type loc struct {
-	id  int64
-	uid uint32
+	id       int64
+	uid      uint32
+	validity uint32
 }
 
 // locate groups ids by the folder they'll leave: from, or wherever each one
@@ -32,9 +37,11 @@ func (s *Store) locate(ids []int64, from string) (map[string][]loc, error) {
 		label := from
 		var err error
 		if from == "" {
-			label, l.uid, err = s.location(id)
+			err = s.db.QueryRow(`SELECT l.label,l.uid,state.uidvalidity FROM message_labels l
+				JOIN label_state state ON state.label=l.label WHERE l.message_id=? ORDER BY l.label LIMIT 1`, id).Scan(&label, &l.uid, &l.validity)
 		} else {
-			err = s.db.QueryRow(`SELECT uid FROM message_labels WHERE message_id=? AND label=?`, id, from).Scan(&l.uid)
+			err = s.db.QueryRow(`SELECT l.uid,state.uidvalidity FROM message_labels l JOIN label_state state
+				ON state.label=l.label WHERE l.message_id=? AND l.label=?`, id, from).Scan(&l.uid, &l.validity)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("message %d is not in %s any more; sync and try again", id, from)
@@ -47,24 +54,40 @@ func (s *Store) locate(ids []int64, from string) (map[string][]loc, error) {
 
 // transfer moves (or copies) uids from the folder to another and returns the
 // UIDs they got there, keyed by old UID, when the server reports them.
-func transfer(ss *session, from string, uids []imap.UID, to string, copy bool) (map[imap.UID]imap.UID, error) {
+func (s *Store) openCached(ss *session, label string) error {
+	validity, _ := s.labelState(label)
+	return openUIDs(ss, label, validity)
+}
+
+func openUIDs(ss *session, label string, validity uint32) error {
+	if err := ss.open(label); err != nil {
+		return err
+	}
+	if validity == 0 || ss.validity != validity {
+		return fmt.Errorf("message identifiers changed in %q; sync and try again", label)
+	}
+	return nil
+}
+
+func transfer(ss *session, from string, uids []imap.UID, to string, copy bool) (map[imap.UID]imap.UID, uint32, error) {
 	if err := ss.open(from); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	set := imap.UIDSetNum(uids...)
 	var src, dst imap.NumSet
+	var validity uint32
 	if copy {
 		d, err := ss.cl.Copy(set, to).Wait()
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		src, dst = d.SourceUIDs, d.DestUIDs
+		src, dst, validity = d.SourceUIDs, d.DestUIDs, d.UIDValidity
 	} else {
 		d, err := ss.cl.Move(set, to).Wait()
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		src, dst = d.SourceUIDs, d.DestUIDs
+		src, dst, validity = d.SourceUIDs, d.DestUIDs, d.UIDValidity
 	}
 	out := map[imap.UID]imap.UID{}
 	s, _ := src.(imap.UIDSet)
@@ -76,7 +99,7 @@ func transfer(ss *session, from string, uids []imap.UID, to string, copy bool) (
 			}
 		}
 	}
-	return out, nil
+	return out, validity, nil
 }
 
 // expunge removes uids from a folder. In Gmail that drops the folder's label;
@@ -84,6 +107,10 @@ func transfer(ss *session, from string, uids []imap.UID, to string, copy bool) (
 func expunge(ss *session, folder string, uids []imap.UID) error {
 	if err := ss.open(folder); err != nil {
 		return err
+	}
+	caps := ss.cl.Caps()
+	if !caps.Has(imap.CapUIDPlus) && !caps.Has(imap.CapIMAP4rev2) {
+		return errors.New("this server does not support safe deletion by UID")
 	}
 	set := imap.UIDSetNum(uids...)
 	del := &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true, Flags: []imap.Flag{imap.FlagDeleted}}
@@ -95,19 +122,34 @@ func expunge(ss *session, folder string, uids []imap.UID) error {
 
 // relabel applies one finished server change to the cache: id left from (if
 // any) and, when to is synced and its UID known, arrived there.
-func (s *Store) relabel(id int64, from, to string, uid uint32, synced bool) error {
-	s.touch(id)
-	if from != "" {
-		if _, err := s.db.Exec(`DELETE FROM message_labels WHERE message_id=? AND label=?`, id, from); err != nil {
-			return err
-		}
+func (s *Store) relabel(moves []Moved, synced []string) error {
+	for _, m := range moves {
+		s.touch(m.ID)
 	}
-	if to != "" && synced && uid != 0 { // the row may be gone if a sync pruned it; that sync's successor refetches it
-		_, err := s.db.Exec(`INSERT INTO message_labels SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM messages WHERE id=?1)
-			ON CONFLICT(message_id,label) DO UPDATE SET uid=excluded.uid`, id, to, uid)
+	tx, err := s.db.Begin()
+	if err != nil {
 		return err
 	}
-	return nil
+	defer tx.Rollback()
+	for _, m := range moves {
+		if m.From != "" {
+			if _, err := tx.Exec(`DELETE FROM message_labels WHERE message_id=? AND label=?`, m.ID, m.From); err != nil {
+				return err
+			}
+		}
+		if m.To != "" && m.UID != 0 && m.Validity != 0 && slices.Contains(synced, m.To) {
+			if _, err := tx.Exec(`INSERT INTO label_state(label,uidvalidity,last_uid) VALUES(?,?,0) ON CONFLICT(label) DO NOTHING`, m.To, m.Validity); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO message_labels SELECT ?1,?2,?3
+				WHERE EXISTS(SELECT 1 FROM messages WHERE id=?1)
+				AND EXISTS(SELECT 1 FROM label_state WHERE label=?2 AND uidvalidity=?4)
+				ON CONFLICT(message_id,label) DO UPDATE SET uid=excluded.uid`, m.ID, m.To, m.UID, m.Validity); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 // move is the one primitive behind archive, delete, spam, drag-and-drop and
@@ -125,7 +167,7 @@ func (a *App) move(ids []int64, from, to string, copy bool) ([]Moved, error) {
 	synced := a.config().Labels
 	all, trash, junk := a.store.roleFolder("all"), a.store.roleFolder("trash"), a.store.roleFolder("junk")
 	var out []Moved
-	err = a.imap(func(ss *session) error {
+	err = a.imapWrite(func(ss *session) error {
 		for src, locs := range groups {
 			if src == to {
 				continue
@@ -133,43 +175,74 @@ func (a *App) move(ids []int64, from, to string, copy bool) ([]Moved, error) {
 			// Out of All Mail, Gmail treats a move as delete. Filing elsewhere
 			// means adding a label, so copy; Trash and Spam really are moves.
 			cp := copy || (src != "" && src == all && to != trash && to != junk)
+			if err := openUIDs(ss, src, locs[0].validity); err != nil {
+				return err
+			}
 			uids := make([]imap.UID, len(locs))
 			for i, l := range locs {
+				if l.validity != locs[0].validity {
+					return errors.New("mailbox changed during the action; sync and try again")
+				}
 				uids[i] = imap.UID(l.uid)
 			}
-			dest, err := transfer(ss, src, uids, to, cp)
+			dest, validity, err := transfer(ss, src, uids, to, cp)
 			if err != nil {
 				return err
 			}
+			start := len(out)
+			missing := false
 			for _, l := range locs {
-				m := Moved{ID: l.id, From: src, To: to, UID: uint32(dest[imap.UID(l.uid)])}
-				left := src
-				if cp {
-					m.From, left = "", ""
+				uid := uint32(dest[imap.UID(l.uid)])
+				if validity != 0 && uid == 0 {
+					missing = true
+					continue
 				}
-				if err := a.store.relabel(l.id, left, to, m.UID, slices.Contains(synced, to)); err != nil {
-					return err
+				m := Moved{ID: l.id, From: src, To: to, UID: uid, Validity: validity}
+				if cp {
+					m.From = ""
 				}
 				out = append(out, m)
+			}
+			if err := a.store.relabel(out[start:], synced); err != nil {
+				return err
+			}
+			if missing {
+				return errors.New("some messages had already moved; sync and try again")
 			}
 		}
 		return nil
 	})
+	if err != nil {
+		go a.Sync()
+	}
 	return out, err
 }
 
 // Move takes messages out of from (the folder being viewed, or "" for each
 // message's own folder) and puts them in to.
+func moveResult(moves []Moved, err error) ([]Moved, error) {
+	if err != nil && len(moves) > 0 {
+		return append(moves, Moved{Error: err.Error()}), nil
+	}
+	return moves, err
+}
+
 func (a *App) Move(ids []int64, from, to string) ([]Moved, error) {
-	return a.move(ids, from, to, false)
+	return moveResult(a.move(ids, from, to, false))
 }
 
 // AddLabel files messages under to as well, leaving them where they are.
-func (a *App) AddLabel(ids []int64, to string) ([]Moved, error) { return a.move(ids, "", to, true) }
+func (a *App) AddLabel(ids []int64, to string) ([]Moved, error) {
+	return moveResult(a.move(ids, "", to, true))
+}
 
 // Archive takes messages out of from (normally the Inbox). In Gmail that is a
 // move to All Mail, which keeps the message and drops the label.
 func (a *App) Archive(ids []int64, from string) ([]Moved, error) {
+	return moveResult(a.archive(ids, from))
+}
+
+func (a *App) archive(ids []int64, from string) ([]Moved, error) {
 	if from == "" {
 		from = a.store.roleFolder("inbox")
 	}
@@ -189,7 +262,7 @@ func (a *App) Trash(ids []int64, from string) ([]Moved, error) {
 	if to == "" {
 		return nil, errors.New("this account has no Trash folder")
 	}
-	return a.move(ids, from, to, false)
+	return moveResult(a.move(ids, from, to, false))
 }
 
 // Spam moves messages to Spam.
@@ -198,17 +271,26 @@ func (a *App) Spam(ids []int64, from string) ([]Moved, error) {
 	if to == "" {
 		return nil, errors.New("this account has no Spam folder")
 	}
-	return a.move(ids, from, to, false)
+	return moveResult(a.move(ids, from, to, false))
 }
 
 // DeleteForever expunges messages from folder (meant for Trash and Spam). No undo.
 func (a *App) DeleteForever(ids []int64, folder string) error {
+	if role := a.store.folderRole(folder); role != "trash" && role != "junk" {
+		return errors.New("permanent deletion requires the Trash or Spam folder")
+	}
+	if len(ids) == 0 {
+		return nil
+	}
 	groups, err := a.store.locate(ids, folder)
 	if err != nil {
 		return err
 	}
-	return a.imap(func(ss *session) error {
+	return a.imapWrite(func(ss *session) error {
 		locs := groups[folder]
+		if err := openUIDs(ss, folder, locs[0].validity); err != nil {
+			return err
+		}
 		uids := make([]imap.UID, len(locs))
 		for i, l := range locs {
 			uids[i] = imap.UID(l.uid)
@@ -216,12 +298,11 @@ func (a *App) DeleteForever(ids []int64, folder string) error {
 		if err := expunge(ss, folder, uids); err != nil {
 			return err
 		}
+		moves := make([]Moved, 0, len(locs))
 		for _, l := range locs {
-			if err := a.store.relabel(l.id, folder, "", 0, false); err != nil {
-				return err
-			}
+			moves = append(moves, Moved{ID: l.id, From: folder})
 		}
-		return nil
+		return a.store.relabel(moves, nil)
 	})
 }
 
@@ -230,32 +311,73 @@ func (a *App) DeleteForever(ids []int64, folder string) error {
 func (a *App) Undo(moves []Moved) error {
 	all := a.store.roleFolder("all")
 	synced := a.config().Labels
-	return a.imap(func(ss *session) error {
-		for _, m := range moves {
-			if m.UID == 0 {
-				return errors.New("the server didn't report where the message went, so it can't be undone")
-			}
-			uid := imap.UID(m.UID)
-			if m.From == "" { // an added label: take it off again
-				if err := expunge(ss, m.To, []imap.UID{uid}); err != nil {
-					return err
-				}
-				if err := a.store.relabel(m.ID, m.To, "", 0, false); err != nil {
-					return err
-				}
-				continue
-			}
-			copy := m.To == all
-			dest, err := transfer(ss, m.To, []imap.UID{uid}, m.From, copy)
-			if err != nil {
+	type group struct {
+		from, to string
+		validity uint32
+	}
+	groups := make(map[group][]Moved)
+	for _, m := range moves {
+		if m.UID == 0 || m.Validity == 0 {
+			return errors.New("the server didn't report where the message went, so it can't be undone")
+		}
+		g := group{m.From, m.To, m.Validity}
+		groups[g] = append(groups[g], m)
+	}
+	return a.imapWrite(func(ss *session) error {
+		for g, batch := range groups {
+			if err := openUIDs(ss, g.to, g.validity); err != nil {
 				return err
 			}
-			left := m.To
-			if copy {
-				left = ""
+			uids := make([]imap.UID, len(batch))
+			for i, m := range batch {
+				uids[i] = imap.UID(m.UID)
 			}
-			if err := a.store.relabel(m.ID, left, m.From, uint32(dest[uid]), slices.Contains(synced, m.From)); err != nil {
+			changed := make([]Moved, 0, len(batch))
+			var dest map[imap.UID]imap.UID
+			var validity uint32
+			copy := g.to == all && g.from != ""
+			if g.from == "" {
+				if err := expunge(ss, g.to, uids); err != nil {
+					return err
+				}
+			} else {
+				var err error
+				dest, validity, err = transfer(ss, g.to, uids, g.from, copy)
+				if err != nil {
+					return err
+				}
+			}
+			var restored []Moved
+			for i, m := range batch {
+				uid := uint32(dest[uids[i]])
+				if g.from != "" && validity != 0 && uid == 0 {
+					continue
+				}
+				back := Moved{ID: m.ID, From: g.to, To: g.from, UID: uid, Validity: validity}
+				if copy {
+					back.From = ""
+				}
+				changed = append(changed, back)
+				if m.SnoozeKey != "" {
+					restored = append(restored, m)
+				}
+			}
+			if len(restored) != 0 {
+				if err := a.editSnoozed(func(entries map[string]int64) {
+					for _, m := range restored {
+						if entries[m.SnoozeKey] == m.SnoozedUntil {
+							delete(entries, m.SnoozeKey)
+						}
+					}
+				}); err != nil {
+					return err
+				}
+			}
+			if err := a.store.relabel(changed, synced); err != nil {
 				return err
+			}
+			if len(changed) != len(batch) {
+				return errors.New("some messages had already moved; sync and try again")
 			}
 		}
 		return nil
@@ -264,10 +386,8 @@ func (a *App) Undo(moves []Moved) error {
 
 // SetFlags sets read (`\Seen`) or starred (`\Flagged`) on several messages.
 func (a *App) SetFlags(ids []int64, flag string, value bool) error {
-	for _, id := range ids {
-		if err := a.store.setFlag(id, flag, value); err != nil {
-			return err
-		}
+	if err := a.store.setFlags(ids, flag, value); err != nil {
+		return err
 	}
 	go a.pushFlags()
 	return nil
@@ -289,7 +409,7 @@ func (a *App) CreateLabel(name string) error {
 	if err := a.userLabel(name); err != nil {
 		return err
 	}
-	if err := a.imap(func(ss *session) error { return ss.cl.Create(name, nil).Wait() }); err != nil {
+	if err := a.imapWrite(func(ss *session) error { return ss.cl.Create(name, nil).Wait() }); err != nil {
 		return err
 	}
 	if _, err := a.store.db.Exec(`INSERT OR IGNORE INTO folders VALUES(?, '')`, name); err != nil {
@@ -306,7 +426,7 @@ func (a *App) RenameLabel(old, name string) error {
 	if err := a.userLabel(name); err != nil {
 		return err
 	}
-	err := a.imap(func(ss *session) error {
+	err := a.imapWrite(func(ss *session) error {
 		if ss.sel == old || strings.HasPrefix(ss.sel, old+"/") {
 			ss.sel = "" // renaming the selected folder leaves the session unsure where it is
 		}
@@ -346,7 +466,7 @@ func (a *App) DeleteLabel(name string) error {
 	if err := a.userLabel(name); err != nil {
 		return err
 	}
-	err := a.imap(func(ss *session) error {
+	err := a.imapWrite(func(ss *session) error {
 		if ss.sel == name {
 			if err := ss.cl.Unselect().Wait(); err != nil {
 				return err
@@ -370,11 +490,14 @@ func (a *App) DeleteLabel(name string) error {
 // editLabels changes the synced folder list and saves it.
 func (a *App) editLabels(f func([]string) []string) error {
 	a.mu.Lock()
-	a.cfg.Labels = f(slices.Clone(a.cfg.Labels))
+	defer a.mu.Unlock()
 	c := a.cfg
-	a.mu.Unlock()
-	if a.dir == "" { // tests without a data folder
-		return nil
+	c.Labels = f(slices.Clone(c.Labels))
+	if a.dir != "" {
+		if err := saveStoredConfig(a.dir, &c); err != nil {
+			return err
+		}
 	}
-	return saveConfig(a.dir, c)
+	a.cfg = c
+	return nil
 }

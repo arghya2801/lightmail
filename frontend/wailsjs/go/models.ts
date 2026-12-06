@@ -99,6 +99,10 @@ export namespace main {
 	    from: string;
 	    to: string;
 	    uid: number;
+	    validity: number;
+	    error?: string;
+	    snoozeKey?: string;
+	    snoozedUntil?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new Moved(source);
@@ -110,6 +114,10 @@ export namespace main {
 	        this.from = source["from"];
 	        this.to = source["to"];
 	        this.uid = source["uid"];
+	        this.validity = source["validity"];
+	        this.error = source["error"];
+	        this.snoozeKey = source["snoozeKey"];
+	        this.snoozedUntil = source["snoozedUntil"];
 	    }
 	}
 	export class Msg {
@@ -186,6 +194,9 @@ export namespace main {
 	    offset: number;
 	    limit: number;
 	    threads: boolean;
+	    beforeDate?: number;
+	    beforeId?: number;
+	    after?: Msg;
 	
 	    static createFrom(source: any = {}) {
 	        return new Query(source);
@@ -200,6 +211,9 @@ export namespace main {
 	        this.offset = source["offset"];
 	        this.limit = source["limit"];
 	        this.threads = source["threads"];
+	        this.beforeDate = source["beforeDate"];
+	        this.beforeId = source["beforeId"];
+	        this.after = source["after"] ? new Msg(source["after"]) : undefined;
 	    }
 	}
 	export class ServerFolder {

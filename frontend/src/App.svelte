@@ -4,7 +4,7 @@
   import {
     GetConfig, GetSyncStatus, Folders, Senders, List, Open, AllowImages, SetFlags, SaveEmail, SaveAttachment, OpenAttachment, Sync, SetAppearance, SetReaderZoom,
     Archive, Trash, Spam, Move, AddLabel, DeleteForever, Undo, CreateLabel, RenameLabel, DeleteLabel,
-    Thread, ThreadMembers, Snooze, Unsnooze, Unsubscribe,
+    Thread, ThreadMembers, Snooze, Unsubscribe,
   } from '../wailsjs/go/main/App'
   import { EventsOn, WindowSetTitle } from '../wailsjs/runtime/runtime'
   import Reader from './Reader.svelte'
@@ -22,6 +22,7 @@
   let senders = $state([])
   let senderFilter = $state('')
   let msg = $state(null) // the open message
+  let memberOpen = $state(false)
   let thread = $state([]) // the open message's conversation, oldest first
   let snoozing = $state(false) // the Snooze dialog is open
   let snoozeAt = $state('') // its date and time field
@@ -53,7 +54,14 @@
 
   // Searching spans all mail, like Gmail; actions then work on each message where it lives.
   let from = $derived(q.search ? '' : q.label)
-  let role = $derived(byName[from]?.role ?? '')
+  function memberSource(labels, source) {
+    if (labels.includes(source)) return source
+    return labels.find((name) => byName[name]?.role === 'inbox')
+      ?? labels.find((name) => !['all', 'trash', 'junk'].includes(byName[name]?.role))
+      ?? labels[0] ?? ''
+  }
+  let actionFolder = $derived(!selected.size && memberOpen ? memberSource(msg?.labels ?? [], from) : from)
+  let role = $derived(byName[actionFolder]?.role ?? '')
 
   let synced = $derived(folders.filter((f) => f.synced))
   let system = $derived(synced.filter((f) => f.role && f.role !== 'junk' && f.role !== 'trash').sort((a, b) => roleOrder.indexOf(a.role) - roleOrder.indexOf(b.role)))
@@ -95,10 +103,13 @@
         rows.push({ path, text: parts[i - 1], depth: i - 1, folder: byName[path]?.synced ? byName[path] : null })
       }
     }
-    for (const r of rows) r.kids = rows.some((o) => o.path.startsWith(r.path + '/'))
+    for (let i = 0; i < rows.length; i++) rows[i].kids = !!rows[i + 1]?.path.startsWith(rows[i].path + '/')
     return rows
   })
-  let tree = $derived(allTree.filter((r) => ![...collapsed].some((c) => r.path.startsWith(c + '/'))))
+  let tree = $derived(allTree.filter((r) => {
+    const parts = r.path.split('/')
+    return !parts.slice(0, -1).some((_, i) => collapsed.has(parts.slice(0, i + 1).join('/')))
+  }))
 
   let visibleSenders = $derived(
     // Empty filter: only the sender being viewed, so it can still be cleared.
@@ -110,21 +121,48 @@
   // last load started by then. A load started later reads the result itself.
   const hidden = new Map()
   let loads = 0
-  let shown = 0
-  // keepScroll reloads as many rows as are shown, so the list doesn't shrink under the reader.
+  let generation = 0
+  let pageBusy = false
+  let offset = 0
+  let cursor = null
+  const queryKey = () => JSON.stringify($state.snapshot(q))
   async function load(reset, keepScroll) {
+    const gen = generation
+    if (!reset && pageBusy) return
+    pageBusy = true
     const n = ++loads
-    const limit = reset && keepScroll ? Math.max(100, items.length) : 100
-    let page = (await List({ ...q, label: from, offset: reset ? 0 : items.length, limit })) ?? []
-    if (n < shown) return // a newer load already landed
-    shown = n
-    more = page.length === limit
-    page = page.filter((m) => !hidden.has(m.id) || (hidden.get(m.id) !== null && n > hidden.get(m.id)))
-    for (const [id, last] of hidden) if (last !== null && n > last) hidden.delete(id)
-    items = reset ? page : [...items, ...page]
-    if (reset && !keepScroll) reveal('center')
+    const key = queryKey()
+    const query = { ...$state.snapshot(q), label: from }
+    const wanted = reset && keepScroll ? Math.max(100, items.length) : 100
+    const start = reset ? 0 : offset
+    let last = reset ? null : cursor
+    let page = []
+    try {
+      for (let pos = start; pos < start + wanted;) {
+        const limit = Math.min(5000, start + wanted - pos)
+        const part = (await List({ ...query, after: last ?? undefined, offset: pos, limit })) ?? []
+        if (gen !== generation || key !== queryKey() || n !== loads) return
+        page.push(...part)
+        pos += part.length
+        if (part.length) last = part.at(-1)
+        if (part.length < limit) break
+      }
+      if (gen !== generation || key !== queryKey() || n !== loads) return
+      offset = start + page.length
+      cursor = last
+      more = page.length === wanted
+      page = page.filter((m) => !hidden.has(m.id) || (hidden.get(m.id) !== null && n > hidden.get(m.id)))
+      for (const [id, last] of hidden) if (last !== null && n > last) hidden.delete(id)
+      const seen = new Set(reset ? [] : items.map((m) => m.id))
+      page = page.filter((m) => !seen.has(m.id) && seen.add(m.id))
+      items = reset ? page : [...items, ...page]
+      if (reset && !keepScroll) reveal('center')
+    } catch (e) {
+      if (gen === generation && n === loads) fail("Couldn't load messages. " + e)
+    } finally {
+      if (gen === generation && n === loads) pageBusy = false
+    }
   }
-
   // Scroll the open message's row into view (in conversations, its conversation's
   // row), or to the top when it isn't listed.
   async function reveal(block = 'nearest') {
@@ -141,8 +179,28 @@
   })
 
   let chosen = false
+  let countRequest = 0
+  let senderRequest = 0
+  const senderPending = new Map()
+  async function loadSenders(folder) {
+    const n = ++senderRequest
+    let pending = senderPending.get(folder)
+    if (!pending) {
+      pending = Senders(folder).finally(() => senderPending.delete(folder))
+      senderPending.set(folder, pending)
+    }
+    try {
+      const result = (await pending) ?? []
+      if (n === senderRequest && folder === from) senders = result
+    } catch (e) {
+      if (n === senderRequest) fail("Couldn't load senders. " + e)
+    }
+  }
   async function counts() {
-    folders = (await Folders()) ?? []
+    const n = ++countRequest
+    const result = (await Folders()) ?? []
+    if (n !== countRequest) return
+    folders = result
     const unread = folders.find((f) => f.role === 'inbox')?.unread
     WindowSetTitle(unread ? `(${unread}) Lightmail` : 'Lightmail') // shows on the taskbar
     if (!chosen && folders.length) {
@@ -151,7 +209,7 @@
       const folder = synced.find((f) => f.name === last) ?? synced.find((f) => f.role === 'inbox') ?? synced[0]
       if (folder && !q.label) q.label = folder.name
     }
-    senders = (await Senders(from)) ?? []
+    if (senderFilter || q.sender) loadSenders(from)
   }
 
   // Reload the list when any filter changes; search is debounced.
@@ -159,6 +217,16 @@
   $effect(() => {
     const { label, sender, search, sort, threads } = q
     untrack(() => {
+      generation++
+      items = []
+      offset = 0
+      cursor = null
+      more = false
+      msg = null
+      thread = []
+      memberOpen = false
+      picker = null
+      snoozing = false
       selected.clear() // rows the new filter hides mustn't stay picked
       anchor = null
       if (label) try { localStorage.setItem('lastFolder', JSON.stringify(label)) } catch {}
@@ -167,7 +235,10 @@
     timer = setTimeout(() => load(true), search ? 200 : 0)
   })
   $effect(() => {
-    Senders(from).then((s) => (senders = s ?? []))
+    const folder = from
+    const needed = senderFilter || q.sender
+    if (needed) loadSenders(folder)
+    else { senderRequest++; senders = [] }
   })
 
   // Leaving Settings with unsaved edits asks first; false means stay.
@@ -212,18 +283,32 @@
   const modal = (d) => d.showModal()
 
   // Show the headers at once; the body follows when it has downloaded.
-  async function open(m) {
+  let openRequest = 0
+  async function open(m, member = false) {
     if (!(await leave())) return
     view = 'reader'
+    memberOpen = member
+    const request = ++openRequest
     msg = { ...$state.snapshot(m), html: '', labels: [], loading: true }
     if (!thread.some((t) => t.id === m.id)) thread = []
-    Thread(m.id).then((t) => {
-      if (msg?.id !== m.id) return
+    const gen = generation
+    const grouped = q.threads
+    const scope = from
+    Thread(m.id).then(async (t) => {
+      if (request !== openRequest || generation !== gen || msg?.id !== m.id) return
       thread = t ?? []
       // A grouped row opens the whole conversation, so all of it counts as read.
       const unread = thread.filter((t) => !t.read && t.id !== m.id).map((t) => t.id)
-      if (q.threads && unread.length) SetFlags(unread, '\\Seen', true).then(() => { thread = thread.map((t) => ({ ...t, read: true })); counts() })
-    })
+      if (grouped && unread.length) {
+        const members = new Set((await ThreadMembers([m.id], scope)) ?? [])
+        const scoped = unread.filter((id) => members.has(id))
+        if (scoped.length && request === openRequest && generation === gen) {
+          await SetFlags(scoped, '\\Seen', true)
+          if (request === openRequest && generation === gen && msg?.id === m.id) thread = thread.map((t) => scoped.includes(t.id) ? { ...t, read: true } : t)
+          counts()
+        }
+      }
+    }).catch((e) => fail("Couldn't mark conversation read. " + e))
     let full
     try {
       full = await Open(m.id, false)
@@ -232,7 +317,7 @@
       if (msg?.id === m.id) msg = { ...msg, loading: false, error: "Couldn't download this message. " + e }
       return
     }
-    if (msg?.id === m.id) msg = full // unless another message was opened meanwhile
+    if (request === openRequest && generation === gen && msg?.id === m.id) msg = full // unless another message was opened meanwhile
     if (!m.read) {
       m.read = true
       counts()
@@ -267,7 +352,8 @@
   // What an action applies to: the selection, else the open message.
   const targets = () => (selected.size ? [...selected] : msg ? [msg.id] : [])
   const rowsOf = (ids) => {
-    const rows = items.filter((m) => ids.includes(m.id))
+    const idsSet = new Set(ids)
+    const rows = items.filter((m) => idsSet.has(m.id))
     return rows.length || !msg ? rows : [msg]
   }
 
@@ -299,22 +385,35 @@
 
   // Grouped rows act on their whole conversation: its messages in the folder
   // being viewed (scope ''), or anywhere outside Trash and Spam.
-  async function widen(ids, scope = from) {
-    if (!q.threads || !ids.length) return ids
+  async function widen(ids, scope = from, grouped = q.threads) {
+    if (!grouped || !ids.length) return ids
     const all = (await ThreadMembers(ids, scope)) ?? []
     return all.length ? all : ids
   }
 
   async function act(kind, to = '', ids = targets()) {
     if (!ids.length) return
+    const source = from
+    const memberId = msg?.id
+    const member = !selected.size && memberOpen && ids.length === 1 && ids[0] === memberId
+    let src = member ? '' : source
+    const memberLabels = member ? [...(msg?.labels ?? [])] : []
+    const grouped = !member && q.threads
+    const gen = generation
+    const key = queryKey()
     try {
-      ids = await widen(ids, kind === 'label' ? '' : from)
+      if (member && kind !== 'label') {
+        const labels = memberLabels.length ? memberLabels : (await Open(memberId, false)).labels ?? []
+        src = memberSource(labels, source)
+        if (!src) throw new Error('No source folder found for this message.')
+      }
+      ids = await widen(ids, kind === 'label' ? '' : src, grouped)
     } catch (e) {
       return fail(`Couldn't ${failed[kind](to)}. ${e}`)
     }
     const n = ids.length
     if (kind === 'forever' && !(await ask(`Delete ${n === 1 ? 'this message' : `${n} messages`} forever? This can't be undone.`, 'Delete forever'))) return
-    const src = from
+    if (gen !== generation || key !== queryKey()) return
     if (kind !== 'label') {
       for (const id of ids) hidden.set(id, null)
       takeOut(ids)
@@ -338,32 +437,42 @@
     }
     finished()
     counts()
+    const partialError = moved?.find((m) => m.error)?.error
+    moved = moved?.filter((m) => !m.error)
     const undo = moved?.length && moved.every((m) => m.uid)
     flash(`${done[kind](to)}${n > 1 ? `: ${n} messages` : ''}.`, undo && 'Undo (z)', async () => {
       try {
         await Undo(moved)
-        if (kind === 'snooze') await Unsnooze(ids)
       } catch (e) {
         fail("Couldn't undo. " + e)
       }
       load(true, true)
       counts()
     })
+    if (partialError) {
+      load(true, true)
+      if (undo) flash('Some messages could not be changed: ' + partialError, 'Undo (z)', toast.fn)
+      else fail('Some messages could not be changed: ' + partialError)
+    }
   }
 
   async function flag(flag, key, value) {
     let ids = targets()
     if (!ids.length) return
     const rows = rowsOf(ids)
+    const grouped = !selected.size && memberOpen ? false : q.threads
+    const gen = generation
+    const keyBefore = queryKey()
     value ??= rows.some((m) => !m[key])
     try {
-      if (key === 'read' || !value) ids = await widen(ids, '') // a star goes on the one message, as in Gmail
+      if (key === 'read' || !value) ids = await widen(ids, key === 'read' ? from : '', grouped) // a star goes on the one message, as in Gmail
+      if (gen !== generation || keyBefore !== queryKey()) return
       await SetFlags(ids, flag, value)
     } catch (e) {
       return fail(`Couldn't ${key === 'read' ? (value ? 'mark read' : 'mark unread') : value ? 'star' : 'unstar'}. ${e}`)
     }
     for (const m of rows) m[key] = value
-    if (msg && ids.includes(msg.id)) msg[key] = value
+    if (generation === gen && msg && ids.includes(msg.id)) msg[key] = value
     if (key === 'read') counts()
   }
   const setRead = (value) => flag('\\Seen', 'read', value)
@@ -405,7 +514,7 @@
   async function unsubscribe() {
     const m = msg
     const who = m.fromName || m.fromAddr
-    if (m.oneClick && !(await ask(`Unsubscribe from ${who}? Lightmail sends the request for you.`, 'Unsubscribe'))) return
+    if (m.oneClick && !(await ask(`Unsubscribe from ${who}? Lightmail checks the signed headers before sending a request.`, 'Unsubscribe'))) return
     try {
       flash((await Unsubscribe(m.id)) ? `Asked ${who} to unsubscribe you.` : 'Opened the unsubscribe link; finish there.')
     } catch (e) {
@@ -554,7 +663,8 @@
   let readerZoom = $state(100)
   function zoomReader(d) {
     readerZoom = zoomStep(readerZooms, readerZoom, d)
-    SetReaderZoom(readerZoom)
+    clearTimeout(zoomReader.timer)
+    zoomReader.timer = setTimeout(() => SetReaderZoom(readerZoom), 250)
   }
 
   // Folders in sidebar order: shown ones for g 1–9, all of them for the Go to picker.
@@ -675,7 +785,8 @@
   }
   function setLook(change) {
     appearance({ ...look, ...change })
-    SetAppearance(look.density, look.layout, look.scale)
+    clearTimeout(setLook.timer)
+    setLook.timer = setTimeout(() => SetAppearance(look.density, look.layout, look.scale), 250)
   }
 
   onMount(async () => {
@@ -804,7 +915,7 @@
       {/if}
       <MailList {items} {selected} current={msg?.id} bind:el={listEl} onpick={pick} onopen={openRow} ontoggle={toggle} onstar={star} ondragstart={dragstart}
         table={look.layout === 'table'} sort={q.sort} onsort={(s) => { q.sort = s; localStorage.setItem('sort', JSON.stringify(s)) }}
-        onmore={() => more && ((more = false), load(false))}>
+        onmore={() => more && load(false)}>
         {#snippet empty()}
           {#if q.search || q.sender}Nothing matches. Clear the search or pick another sender.
           {:else if sync.running}Fetching your mail…
@@ -829,7 +940,7 @@
       </div>
     {:else if msg}
       {#key `${msg.id}:${msg.blocked}:${msg.loading}`}
-        <Reader {msg} {onkey} zoom={readerZoom} onzoom={zoomReader} {thread} onthread={open} onunsubscribe={unsubscribe}
+        <Reader {msg} {onkey} zoom={readerZoom} onzoom={zoomReader} {thread} onthread={(m) => open(m, true)} onunsubscribe={unsubscribe}
           {actions} onsave={save} onattach={attachment} onimages={loadImages} onerror={fail}
           chips={(msg.labels ?? []).filter((l) => l !== from).map(label)} />
       {/key}
