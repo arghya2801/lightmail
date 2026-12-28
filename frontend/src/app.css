@@ -2,17 +2,17 @@
   --chrome: #e6e9ed;
   --paper: #fdfdfc;
   --ink: #1f2733;
-  --muted: #6b7584;
+  --muted: #5b6573;
   --rule: #d3d8df;
   --mark: rgba(242, 201, 76, 0.55);
   --focus: #3d6fb6;
   --picked: color-mix(in srgb, var(--focus) 10%, var(--paper));
   --drop: color-mix(in srgb, var(--focus) 18%, transparent);
-  --star: #c98a0c;
+  --star: #9a6800;
   --warn: #b3261e;
   /* density: comfortable by default, overridden by [data-density="compact"] */
   --side-w: 232px;
-  --list-w: 360px;
+  --list-w: clamp(260px, calc(28vw / var(--scale, 1)), 480px);
   --nav-py: 5px;
   --row-py: 12px;
   --row-px: 16px;
@@ -43,7 +43,7 @@
 
 :root[data-density="compact"] {
   --side-w: 196px;
-  --list-w: 440px; /* one-line rows need room for sender and subject */
+  --list-w: clamp(340px, calc(33vw / var(--scale, 1)), 560px); /* one-line rows need room for sender and subject */
   --nav-py: 2px;
   --row-py: 7px;
   --row-px: 12px;
@@ -71,8 +71,9 @@ button {
 button:hover { background: var(--rule); }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 input, select, textarea {
-  background: var(--paper); border: 1px solid var(--rule); border-radius: 4px; padding: 5px 8px;
+  background: var(--paper); border: 1px solid color-mix(in srgb, var(--ink) 48%, var(--paper)); border-radius: 4px; padding: 5px 8px;
 }
+::placeholder { color: var(--muted); opacity: 1; }
 ::selection { background: var(--mark); }
 
 .muted { color: var(--muted); }

@@ -1,15 +1,21 @@
 package main
 
 import (
+	"crypto/sha256"
 	"embed"
+	"fmt"
 	"log"
 	"net/http"
 	"path/filepath"
+	"strings"
+	"syscall"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+	win32 "golang.org/x/sys/windows"
 )
 
 //go:embed all:frontend/dist
@@ -19,11 +25,11 @@ func main() {
 	dir, portable := dataDir()
 	store, err := openStore(filepath.Join(dir, "cache.db"))
 	if err != nil {
-		log.Fatal(err)
+		fatal(err)
 	}
 	app, err := NewApp(dir, portable, store)
 	if err != nil {
-		log.Fatal(err)
+		fatal(err)
 	}
 	win := &windows.Options{}
 	// No GPU process: about 70 MB less memory (246 to 176 MB private, measured) for
@@ -42,12 +48,28 @@ func main() {
 		AssetServer:      &assetserver.Options{Assets: assets, Handler: imageHandler(dir)},
 		BackgroundColour: &options.RGBA{R: 230, G: 233, B: 237, A: 1},
 		OnStartup:        app.startup,
-		Windows:          win,
-		Bind:             []interface{}{app},
+		// Two copies on one data folder would overwrite each other's settings.
+		SingleInstanceLock: &options.SingleInstanceLock{
+			UniqueId: fmt.Sprintf("lightmail-%x", sha256.Sum256([]byte(strings.ToLower(dir)))),
+			OnSecondInstanceLaunch: func(options.SecondInstanceData) {
+				runtime.WindowUnminimise(app.ctx)
+				runtime.Show(app.ctx)
+			},
+		},
+		Windows: win,
+		Bind:    []interface{}{app},
 	})
 	if err != nil {
-		log.Fatal(err)
+		fatal(err)
 	}
+}
+
+// fatal shows why the app can't start; a windowed program has no console to print to.
+func fatal(err error) {
+	text, _ := syscall.UTF16PtrFromString(err.Error())
+	title, _ := syscall.UTF16PtrFromString("Lightmail can't start")
+	win32.MessageBox(0, text, title, win32.MB_ICONERROR)
+	log.Fatal(err)
 }
 
 // /img?u=<remote url> serves validated images from the disk cache.

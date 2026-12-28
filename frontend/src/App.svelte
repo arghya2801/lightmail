@@ -4,7 +4,7 @@
   import {
     GetConfig, GetSyncStatus, Folders, Senders, List, Open, AllowImages, SetFlags, SaveEmail, SaveAttachment, OpenAttachment, Sync, SetAppearance, SetReaderZoom,
     Archive, Trash, Spam, Move, AddLabel, DeleteForever, Undo, CreateLabel, RenameLabel, DeleteLabel,
-    Thread, ThreadMembers, Snooze, Unsubscribe,
+    Thread, ThreadMembers, Snooze, Unsubscribe, Prefetch, SyncFolder,
   } from '../wailsjs/go/main/App'
   import { EventsOn, WindowSetTitle } from '../wailsjs/runtime/runtime'
   import Reader from './Reader.svelte'
@@ -18,6 +18,7 @@
   let q = $state({ label: '', sender: '', search: '', sort: stored('sort', 'date:desc'), threads: stored('threads', false) })
   let items = $state([])
   let more = $state(true)
+  let ready = $state(true) // an account is set up; false on first run
   let folders = $state([]) // every server folder, with local counts
   let senders = $state([])
   let senderFilter = $state('')
@@ -35,6 +36,7 @@
   let syncError = '' // the last finished sync's error, toasted once
   let syncedAt = $state(null)
   let toast = $state(null)
+  let trouble = $state(null) // the last error; stays until dismissed, whatever toasts come and go
   let question = $state(null) // { text, ok, value, resolve } while ask() waits for an answer
   let helpEl = $state()
   let searchEl = $state()
@@ -122,9 +124,15 @@
   const hidden = new Map()
   let loads = 0
   let generation = 0
-  let pageBusy = false
+  let pageBusy = $state(true)
+  let focusFirst = false // Enter in the search box goes to the results once they load
+  // Where you were in each folder: the open message, scroll offset and rows loaded.
+  const places = new Map()
+  let place = null
+  let scope = ''
   let offset = 0
   let cursor = null
+  const same = (a, b) => a && Object.keys({ ...a, ...b }).every((k) => String(a[k]) === String(b[k]))
   const queryKey = () => JSON.stringify($state.snapshot(q))
   async function load(reset, keepScroll) {
     const gen = generation
@@ -133,7 +141,7 @@
     const n = ++loads
     const key = queryKey()
     const query = { ...$state.snapshot(q), label: from }
-    const wanted = reset && keepScroll ? Math.max(100, items.length) : 100
+    const wanted = Math.max(100, reset && keepScroll ? items.length : 0, reset ? place?.count ?? 0 : 0)
     const start = reset ? 0 : offset
     let last = reset ? null : cursor
     let page = []
@@ -155,13 +163,50 @@
       for (const [id, last] of hidden) if (last !== null && n > last) hidden.delete(id)
       const seen = new Set(reset ? [] : items.map((m) => m.id))
       page = page.filter((m) => !seen.has(m.id) && seen.add(m.id))
+      if (reset && keepScroll) { // a sync mostly brings the same rows; keep those, so only changed ones redraw
+        const old = new Map(items.map((m) => [m.id, m]))
+        page = page.map((m) => (same(old.get(m.id), m) ? old.get(m.id) : m))
+      }
       items = reset ? page : [...items, ...page]
-      if (reset && !keepScroll) reveal('center')
+      if (reset) place ? goBack() : !keepScroll && reveal('center')
+      prefetch()
+      if (focusFirst && items.length) focusRow(items[0].id)
+      focusFirst = false
     } catch (e) {
       if (gen === generation && n === loads) fail("Couldn't load messages. " + e)
     } finally {
       if (gen === generation && n === loads) pageBusy = false
     }
+  }
+  // Download what's on screen and a little below, so opening it doesn't wait.
+  function prefetch() {
+    clearTimeout(prefetch.t)
+    prefetch.t = setTimeout(() => {
+      if (!listEl || !items.length) return
+      const r = listEl.getBoundingClientRect()
+      const id = +document.elementFromPoint(r.left + r.width / 2, r.top + 10)?.closest('.item')?.dataset.id
+      const i = Math.max(0, items.findIndex((m) => m.id === id))
+      Prefetch(items.slice(i, i + 40).map((m) => m.id), q.label)
+    }, 150)
+  }
+  // Return to a folder's saved place. A message left unread stays closed, since opening marks it read.
+  async function goBack() {
+    const { id, top } = place
+    place = null
+    const m = items.find((m) => m.id === id)
+    if (m?.read && !msg) open(m)
+    await tick()
+    if (listEl) listEl.scrollTop = top
+  }
+  async function focusRow(id) {
+    await tick()
+    const row = listEl?.querySelector(`[data-id="${id}"]`)
+    row?.focus({ preventScroll: true })
+    row?.scrollIntoView({ block: 'nearest' })
+  }
+  function toResults() {
+    focusFirst = pageBusy
+    if (!pageBusy && items.length) focusRow(items[0].id)
   }
   // Scroll the open message's row into view (in conversations, its conversation's
   // row), or to the top when it isn't listed.
@@ -218,13 +263,23 @@
     const { label, sender, search, sort, threads } = q
     untrack(() => {
       generation++
+      const next = JSON.stringify([label, sender, search])
+      if (next !== scope) {
+        // A new sort or grouping keeps the message open; another folder or search doesn't.
+        if (scope && !JSON.parse(scope)[2] && !place) places.set(scope, { id: msg?.id, top: listEl?.scrollTop ?? 0, count: items.length })
+        if (label && label !== (scope && JSON.parse(scope)[0])) SyncFolder(label)
+        scope = next
+        place = places.get(next) ?? null
+        openRequest++
+        msg = null
+        thread = []
+        memberOpen = false
+      }
+      pageBusy = true
       items = []
       offset = 0
       cursor = null
       more = false
-      msg = null
-      thread = []
-      memberOpen = false
       picker = null
       snoozing = false
       selected.clear() // rows the new filter hides mustn't stay picked
@@ -246,9 +301,14 @@
     return view !== 'settings' || !settingsDirty || !!(await ask('Discard your unsaved changes to Settings?', 'Discard'))
   }
 
+  async function back() {
+    if (!(await leave())) return
+    view = 'reader'
+    focusRow(msg?.id ?? items[0]?.id)
+  }
+
   async function go(name) {
     if (!(await leave())) return
-    if (name !== q.label) msg = null // its actions would use the new folder as the source
     q.label = name
     q.sender = ''
     q.search = ''
@@ -257,18 +317,34 @@
   }
 
   // Toasts fade after 6 seconds (10 with Undo) unless hovered; errors stay until dismissed.
-  // A plain toast joins an Undo toast instead of replacing it.
+  // A plain toast joins an Undo toast instead of replacing it, and a new Undo toast
+  // keeps the one it covers, so pressing z again undoes the action before.
   function flash(text, action, fn) {
-    toast = !action && toast?.action && !toast.error ? { ...toast, text: `${toast.text} ${text}` } : { text, action, fn }
+    toast = !action && toast?.action ? { ...toast, text: `${toast.text} ${text}` } : { text, action, fn, prev: action && toast?.action ? toast : null }
     later()
   }
-  function fail(text) {
-    clearTimeout(flash.t)
-    toast = { text, action: 'Dismiss', fn: () => {}, error: true }
+  function fail(text, action = 'Dismiss', fn = () => {}) {
+    trouble = { text, action, fn }
+  }
+  function syncFailed(error) {
+    if (/login|password/i.test(error)) fail('Sync failed: ' + error, 'Open Settings', () => (view = 'settings'))
+    else fail('Sync failed: ' + error)
+    trouble.sync = true
+  }
+  function settle() {
+    const { fn } = trouble
+    trouble = null
+    fn()
+  }
+  function runToast() {
+    const { fn, prev } = toast
+    toast = prev ?? null
+    later()
+    fn()
   }
   function later() {
     clearTimeout(flash.t)
-    if (!toast?.error) flash.t = setTimeout(() => (toast = null), toast?.action ? 10000 : 6000)
+    flash.t = setTimeout(() => (toast = null), toast?.action ? 10000 : 6000)
   }
 
   // In-app stand-in for confirm() and prompt(): resolves to true, the typed text, or null.
@@ -278,9 +354,16 @@
   function answered(e) {
     const { value, resolve } = question
     question = null
+    menuFocus()
     resolve(e.currentTarget.returnValue === 'ok' ? (value ?? true) : null)
   }
   const modal = (d) => d.showModal()
+
+  // Redrawing the message drops the focus of a button in it; keep it in the pane.
+  function holdFocus() {
+    if (!mainEl?.contains(document.activeElement)) return
+    tick().then(() => document.activeElement === document.body && mainEl.focus({ preventScroll: true }))
+  }
 
   // Show the headers at once; the body follows when it has downloaded.
   let openRequest = 0
@@ -289,6 +372,8 @@
     view = 'reader'
     memberOpen = member
     const request = ++openRequest
+    const wasRead = m.read
+    holdFocus()
     msg = { ...$state.snapshot(m), html: '', labels: [], loading: true }
     if (!thread.some((t) => t.id === m.id)) thread = []
     const gen = generation
@@ -317,19 +402,24 @@
       if (msg?.id === m.id) msg = { ...msg, loading: false, error: "Couldn't download this message. " + e }
       return
     }
-    if (request === openRequest && generation === gen && msg?.id === m.id) msg = full // unless another message was opened meanwhile
-    if (!m.read) {
-      m.read = true
+    if (request === openRequest && msg?.id === m.id) { // unless another message was opened meanwhile
+      holdFocus()
+      msg = { ...full, read: wasRead ? msg.read : full.read, flagged: msg.flagged } // t or s may have been pressed while it downloaded
+    }
+    if (!wasRead) {
+      m.read = full.read
       counts()
     }
   }
+  const retry = () => open(items.find((m) => m.id === msg.id) ?? msg, memberOpen)
 
   function step(d) {
     const i = items.findIndex((m) => m.id === msg?.id)
     const next = items[i + d] ?? (i < 0 ? items[0] : null)
     if (next) {
       open(next)
-      listEl?.querySelector(`[data-id="${next.id}"]`)?.scrollIntoView({ block: 'nearest' })
+      if (listEl?.contains(document.activeElement)) focusRow(next.id)
+      else listEl?.querySelector(`[data-id="${next.id}"]`)?.scrollIntoView({ block: 'nearest' })
     }
     if (more && i + d >= items.length - 5) load(false)
   }
@@ -362,12 +452,14 @@
     const gone = new Set(ids)
     const i = items.findIndex((m) => gone.has(m.id))
     const openGone = msg && gone.has(msg.id)
+    const active = document.activeElement
+    const held = listEl?.contains(active) || mainEl?.contains(active)
     items = items.filter((m) => !gone.has(m.id))
     selected.clear()
-    if (openGone) {
-      const next = items[i] ?? items[i - 1]
-      next ? open(next) : (msg = null)
-    }
+    const next = items[i] ?? items[i - 1]
+    if (openGone) next ? open(next) : (msg = null)
+    if (held && next) focusRow(openGone ? next.id : msg?.id ?? next.id) // keep the keyboard in the list
+    if (more && items.length < 30) load(false)
   }
 
   const when = (t) => new Date(t * 1000).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
@@ -391,8 +483,10 @@
     return all.length ? all : ids
   }
 
+  let choosing = false // act is still finding a conversation's messages
   async function act(kind, to = '', ids = targets()) {
-    if (!ids.length) return
+    if (!ids.length || choosing) return
+    choosing = true
     const source = from
     const memberId = msg?.id
     const member = !selected.size && memberOpen && ids.length === 1 && ids[0] === memberId
@@ -410,10 +504,13 @@
       ids = await widen(ids, kind === 'label' ? '' : src, grouped)
     } catch (e) {
       return fail(`Couldn't ${failed[kind](to)}. ${e}`)
+    } finally {
+      choosing = false
     }
     const n = ids.length
     if (kind === 'forever' && !(await ask(`Delete ${n === 1 ? 'this message' : `${n} messages`} forever? This can't be undone.`, 'Delete forever'))) return
     if (gen !== generation || key !== queryKey()) return
+    const wasOpen = n === 1 && msg?.id === ids[0]
     if (kind !== 'label') {
       for (const id of ids) hidden.set(id, null)
       takeOut(ids)
@@ -437,23 +534,39 @@
     }
     finished()
     counts()
+    // Another folder may have loaded without these rows, or a conversation lost the row its other messages show under.
+    if (key !== queryKey() || (member && q.threads)) load(true, true)
     const partialError = moved?.find((m) => m.error)?.error
     moved = moved?.filter((m) => !m.error)
     const undo = moved?.length && moved.every((m) => m.uid)
-    flash(`${done[kind](to)}${n > 1 ? `: ${n} messages` : ''}.`, undo && 'Undo (z)', async () => {
+    const chip = (on) => {
+      if (kind !== 'label' || !msg || !ids.includes(msg.id)) return
+      const rest = (msg.labels ?? []).filter((l) => l !== to)
+      msg.labels = on ? [...rest, to] : rest
+    }
+    if (!partialError && !msg?.labels?.includes(to)) chip(true)
+    const undoIt = async () => {
+      const at = openRequest
       try {
         await Undo(moved)
+        chip(false)
       } catch (e) {
         fail("Couldn't undo. " + e)
       }
-      load(true, true)
       counts()
-    })
+      await load(true, true)
+      if (at !== openRequest || picker || snoozing) return // reading something else by now
+      const back = wasOpen && kind !== 'label' && view === 'reader' && items.find((m) => m.id === ids[0])
+      if (back) {
+        open(back)
+        listEl?.contains(document.activeElement) ? focusRow(back.id) : reveal()
+      }
+    }
     if (partialError) {
       load(true, true)
-      if (undo) flash('Some messages could not be changed: ' + partialError, 'Undo (z)', toast.fn)
+      if (undo) flash('Some messages could not be changed: ' + partialError, 'Undo (z)', undoIt)
       else fail('Some messages could not be changed: ' + partialError)
-    }
+    } else flash(`${done[kind](to)}${n > 1 ? `: ${n} messages` : ''}.`, undo && 'Undo (z)', undoIt)
   }
 
   async function flag(flag, key, value) {
@@ -478,13 +591,18 @@
   const setRead = (value) => flag('\\Seen', 'read', value)
   const setStar = (value) => flag('\\Flagged', 'flagged', value)
   async function star(m) {
-    try {
-      await SetFlags(m.flagged ? await widen([m.id], '') : [m.id], '\\Flagged', !m.flagged)
-    } catch (e) {
-      return fail(`Couldn't ${m.flagged ? 'unstar' : 'star'}. ${e}`)
+    const on = !m.flagged
+    const show = (v) => {
+      m.flagged = v
+      if (msg?.id === m.id) msg.flagged = v
     }
-    m.flagged = !m.flagged
-    if (msg?.id === m.id) msg.flagged = m.flagged
+    show(on)
+    try {
+      await SetFlags(on ? [m.id] : await widen([m.id], ''), '\\Flagged', on)
+    } catch (e) {
+      show(!on)
+      fail(`Couldn't ${on ? 'star' : 'unstar'}. ${e}`)
+    }
   }
 
   async function save() {
@@ -505,7 +623,9 @@
         flash('Images will always load for ' + sender + '. Remove the sender in Settings to undo this.')
       }
       const full = await Open(id, true)
-      if (msg?.id === id) msg = full // unless another message was opened meanwhile
+      if (msg?.id !== id) return // another message was opened meanwhile
+      holdFocus()
+      msg = { ...full, read: msg.read, flagged: msg.flagged }
     } catch (e) {
       fail("Couldn't load images. " + e)
     }
@@ -591,6 +711,9 @@
       .sort((a, b) => a.label.localeCompare(b.label)),
   )
 
+  let lastPick = $state({}) // the folder last used by Move and by Label, offered first
+  const lastFirst = (fs, last) => [...fs.filter((f) => f.name === last), ...fs.filter((f) => f.name !== last)]
+
   // Drag rows onto a folder: drop moves there, Ctrl+drop adds the label.
   // Trash, Spam and All Mail run delete, spam and archive.
   const DT = 'application/x-lightmail-ids'
@@ -626,9 +749,25 @@
       fail(`Couldn't ${what}. ${e}`)
     }
   }
+  let menuFrom = null // what opened the label menu; gets the focus back
+  function menuFocus() {
+    tick().then(() => {
+      if (question || document.activeElement !== document.body) return
+      menuFrom?.focus()
+      menuFrom = null
+    })
+  }
+  function menuKey(e) {
+    const d = { ArrowDown: 1, ArrowUp: -1 }[e.key]
+    if (!d) return
+    e.preventDefault()
+    const all = [...e.currentTarget.children]
+    all[(all.indexOf(e.target) + d + all.length) % all.length].focus()
+  }
   function openMenu(e, path, folder) {
     e.preventDefault()
     e.stopPropagation()
+    menuFrom = e.currentTarget
     const z = look.scale / 100 // app zoom scales left/top too; clientX/Y are already zoomed
     menu = { x: e.clientX / z, y: e.clientY / z, path, folder }
   }
@@ -681,7 +820,8 @@
     const el = mainEl
     if (!el || !msg) return d > 0 && step(1)
     if (d > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight - 2) return step(1)
-    const head = el.querySelector('.sheet > header')?.offsetHeight ?? 0 // pinned, covers the top
+    const header = el.querySelector('.sheet > header')
+    const head = header && getComputedStyle(header).position === 'sticky' ? header.offsetHeight : 0 // pinned, covers the top
     el.scrollBy({ top: d * (el.clientHeight - head) * 0.85 })
   }
 
@@ -694,9 +834,19 @@
       return e.preventDefault()
     }
     if (picker || document.querySelector('dialog[open]')) return
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && e.key === ',') {
+      e.preventDefault()
+      gPending = false
+      view = 'settings'
+      return
+    }
     if (menu && e.key === 'Escape') return (menu = null)
     if (e.target?.closest?.('input, textarea, select')) {
       if (e.key === 'Escape') e.target === searchEl && q.search ? (q.search = '') : e.target.blur()
+      if (e.target === searchEl && (e.key === 'Enter' || e.key === 'ArrowDown')) {
+        e.preventDefault()
+        toResults()
+      }
       return
     }
     // Space presses a control reached with the keyboard; after a mouse click it still pages.
@@ -720,6 +870,8 @@
       if (e.key >= '1' && e.key <= '9' && sideOrder[e.key - 1] !== undefined) go(sideOrder[e.key - 1])
       return
     }
+    // The rest would act on a message Settings is covering.
+    if (view === 'settings' && !['Escape', 'g', '?', 'r', 'z'].includes(e.key)) return
     const keys = {
       j: () => step(1),
       k: () => step(-1),
@@ -738,7 +890,7 @@
       T: () => setLook({ layout: look.layout === 'table' ? 'cards' : 'table' }),
       C: () => setThreads(!q.threads),
       b: snooze,
-      z: () => toast?.action && (toast.fn(), (toast = null)),
+      z: () => toast?.action && runToast(),
       s: () => setStar(),
       I: () => setRead(true),
       U: () => setRead(false),
@@ -747,7 +899,7 @@
       '/': () => searchEl?.focus(),
       g: () => (gPending = true),
       '?': () => helpEl.showModal(),
-      Escape: () => selected.clear(),
+      Escape: () => (view === 'settings' ? ready && back() : selected.size ? selected.clear() : (q.search = '')),
     }
     if (keys[e.key]) {
       e.preventDefault()
@@ -759,10 +911,10 @@
   const keyHelp = [
     ['f / j', 'Next message'], ['d / k', 'Previous message'], ['Space / Shift+Space', 'Page through the message, then open the next'],
     ['e', 'Archive'], ['b', 'Snooze (in the Inbox)'], ['# / Delete', 'Delete (in Trash or Spam: delete forever)'], ['!', 'Report spam (in Spam: not spam)'],
-    ['z', 'Undo, while its toast is showing'], ['v', 'Move to…'], ['c / l', 'Add label…'], ['s', 'Star or unstar'],
-    ['t', 'Mark read or unread'], ['Shift+I / Shift+U', 'Mark read / unread'], ['x', 'Select the open message'], ['Ctrl+A / Esc', 'Select all loaded messages / clear the selection'], ['Ctrl+click / Shift+click', 'Select one more / a range'],
-    ['Ctrl+F / /', 'Search all mail'], ['g 1 … g 9', 'Open the nth folder in the sidebar'], ['g f / g l', 'Go to any folder or label'],
-    ['g i', 'Inbox'], ['g s', 'Settings'], ['Shift+T', 'Switch between Cards and Table'], ['Shift+C', 'Group conversations or list every message'], ['r', 'Sync now'],
+    ['z', 'Undo, while its toast is showing; again undoes the action before'], ['v', 'Move to…'], ['c / l', 'Add label…'], ['s', 'Star or unstar'],
+    ['t', 'Mark read or unread'], ['Shift+I / Shift+U', 'Mark read / unread'], ['x', 'Select the open message'], ['Ctrl+A / Esc', 'Select all loaded messages / clear the selection, then the search'], ['Ctrl+click / Shift+click', 'Select one more / a range'],
+    ['Ctrl+F / /', 'Search all mail; Enter goes to the results'], ['g 1 … g 9', 'Open the nth folder in the sidebar'], ['g f / g l', 'Go to any folder or label'],
+    ['g i', 'Inbox'], ['Ctrl+, / g s', 'Settings'], ['Shift+T', 'Switch between Cards and Table'], ['Shift+C', 'Group conversations or list every message'], ['r', 'Sync now'],
     ['Shift+S', 'Save the message as HTML'], ['Ctrl+Plus / Minus / 0', 'Zoom the message'], ['Ctrl+Shift+Plus / Minus / 0', 'Zoom the whole app'],
     ['Click / Shift+click a heading', 'Sort by that column / add it as another level'], ['Right-click or Menu key on a label', 'Rename, delete or create a label inside it'],
   ]
@@ -772,6 +924,7 @@
     el.querySelector('button')?.focus() // so the Menu key and Shift+F10 leave you in it
     const r = el.getBoundingClientRect()
     el.style.transform = `translate(${r.right > innerWidth ? '-100%' : 0}, ${r.bottom > innerHeight ? '-100%' : 0})`
+    return { destroy: menuFocus }
   }
 
   // Density, layout and text size apply straight away, so Settings can preview them live.
@@ -793,18 +946,20 @@
     const cfg = await GetConfig()
     appearance(cfg)
     readerZoom = cfg.readerZoom || 100
-    if (!cfg.password || !cfg.labels?.length) view = 'settings'
+    ready = !!cfg.password && !!cfg.labels?.length
+    if (!ready) view = 'settings'
     counts()
     sync = await GetSyncStatus() // the first sync starts before this page listens
-    if (sync.error && !sync.running) fail('Sync failed: ' + (syncError = sync.error))
+    if (sync.error && !sync.running) syncFailed((syncError = sync.error))
     return EventsOn('sync', (s) => {
       sync = s
       if (!s.running) {
-        if (s.error && s.error !== syncError) fail('Sync failed: ' + s.error)
+        if (s.error && s.error !== syncError) syncFailed(s.error)
+        if (!s.error && trouble?.sync) trouble = null
         syncError = s.error
         syncedAt = new Date()
       }
-      if (!s.running || items.length < 100) {
+      if (!s.running || items.length < 100 || (s.count && s.label === q.label)) {
         counts()
         load(true, true)
       }
@@ -815,7 +970,8 @@
 <svelte:window onkeydown={onkey} onclick={() => (menu = null)} />
 
 {#snippet folderRow(f, text)}
-  <button class="row" class:on={view === 'reader' && q.label === f.name && !q.search} class:drop={dropOn === f.name} title={f.name}
+  {@const on = view === 'reader' && q.label === f.name && !q.search}
+  <button class="row" class:on aria-current={on ? 'page' : undefined} class:drop={dropOn === f.name} title={f.name}
     onclick={() => go(f.name)} ondragover={(e) => dragover(e, f)} ondragleave={() => dropOn === f.name && (dropOn = '')}
     ondrop={(e) => dropped(e, f)} oncontextmenu={(e) => !f.role && openMenu(e, f.name, f)}>
     <span>{text}</span>{#if f.unread && !noCount.has(f.role)}<span class="n">{f.unread}</span>{/if}
@@ -826,6 +982,7 @@
   <nav class="side">
     <div class="split x" use:resize={{ name: '--side-w', min: 150, max: 480, label: 'Resize the sidebar' }}></div>
     <div class="scroll">
+      {#if ready || folders.length}
       {#each system as f (f.name)}
         <div class="branch">{@render folderRow(f, nameOf(f))}</div>
       {/each}
@@ -867,11 +1024,13 @@
           <span>{s.name}</span>{#if s.unread}<span class="n">{s.unread}</span>{/if}
         </button>
       {/each}
+      {/if}
     </div>
 
     <div class="foot">
-      <button class="row" class:on={view === 'settings'} onclick={() => (view = 'settings')} title="Settings (g s)">Settings</button>
-      <div class="sync">
+      <button class="row" class:on={view === 'settings'} onclick={() => (view = 'settings')} title="Settings (Ctrl+, or g s)">Settings</button>
+      <button class="row" onclick={() => helpEl.showModal()} title="Keyboard shortcuts (?)">Keyboard shortcuts</button>
+      {#if ready}<div class="sync">
         <span class="muted" class:warn={sync.error && !sync.running} title={sync.error || null} role="status">
           {#if sync.running}Syncing{sync.label ? ` ${label(sync.label)}` : ''}… {sync.count ? `${sync.count} new` : ''}
           {:else if sync.error}Sync failed: {sync.error}
@@ -879,7 +1038,7 @@
           {/if}
         </span>
         <button onclick={Sync} disabled={sync.running} title="Sync now (r)">Sync now</button>
-      </div>
+      </div>{/if}
     </div>
   </nav>
 
@@ -915,9 +1074,12 @@
       {/if}
       <MailList {items} {selected} current={msg?.id} bind:el={listEl} onpick={pick} onopen={openRow} ontoggle={toggle} onstar={star} ondragstart={dragstart}
         table={look.layout === 'table'} sort={q.sort} onsort={(s) => { q.sort = s; localStorage.setItem('sort', JSON.stringify(s)) }}
-        onmore={() => more && load(false)}>
+        onscrolled={prefetch} onmore={() => more && load(false)}>
         {#snippet empty()}
-          {#if q.search || q.sender}Nothing matches. Clear the search or pick another sender.
+          {#if pageBusy}{' '}
+          {:else if q.search}Nothing matches{q.sender ? ' from this sender' : ''}. Search looks at subjects, senders and the text of downloaded messages; Gmail's from: and has: don't work here.
+          {:else if q.sender}Nothing from this sender here.
+          {:else if sync.error && !sync.running}Nothing to show, and the last sync failed: {sync.error}
           {:else if sync.running}Fetching your mail…
           {:else if !folders.length}No mail here yet. Pick your folders in Settings, then sync.
           {:else}Nothing in {q.label ? label(q.label) : 'All mail'}.{/if}
@@ -926,22 +1088,22 @@
     </section>
   {/if}
 
-  <main class="main" bind:this={mainEl}>
+  <main class="main" bind:this={mainEl} tabindex="-1">
     {#if view === 'settings'}
-      <Settings onsaved={() => { view = 'reader'; Sync() }} {look} onlook={setLook} bind:dirty={settingsDirty} />
+      <Settings onsaved={() => { ready = true; view = 'reader'; Sync() }} onback={ready ? back : null} {look} onlook={setLook} bind:dirty={settingsDirty} />
     {:else if selected.size > 1 || (selected.size && !selected.has(msg?.id))}
       <div class="bulk">
         <h1>{selected.size} selected</h1>
         {#if more && selected.size >= items.length}<p class="muted">Only loaded messages are selected; scroll the list to load more.</p>{/if}
         <div class="actions">
-          {#each actions as a (a.label)}<button onclick={a.run} title="{a.label} ({a.key})">{a.label}</button>{/each}
+          {#each actions as a (a.key || a.label)}<button onclick={a.run} title={a.key ? `${a.label} (${a.key})` : a.label}>{a.label}</button>{/each}
         </div>
         <button class="muted" onclick={() => selected.clear()} title="Clear selection (Esc)">Clear selection</button>
       </div>
     {:else if msg}
       {#key `${msg.id}:${msg.blocked}:${msg.loading}`}
         <Reader {msg} {onkey} zoom={readerZoom} onzoom={zoomReader} {thread} onthread={(m) => open(m, true)} onunsubscribe={unsubscribe}
-          {actions} onsave={save} onattach={attachment} onimages={loadImages} onerror={fail}
+          {actions} onsave={save} onattach={attachment} onimages={loadImages} onerror={fail} onretry={retry}
           chips={(msg.labels ?? []).filter((l) => l !== from).map(label)} />
       {/key}
     {:else}
@@ -952,19 +1114,29 @@
   {#if picker}
     <Picker title={{ move: 'Move to', label: 'Add label', go: 'Go to' }[picker]}
       folders={picker === 'go' ? order(allTree).map((name) => ({ name, label: name ? label(name) : 'All mail' }))
-        : picker === 'move' ? pickable : pickable.filter((f) => !byName[f.name]?.role)}
-      onclose={() => (picker = null)} onpick={(name) => { const kind = picker; picker = null; kind === 'go' ? go(name) : act(kind, name) }} />
+        : lastFirst(picker === 'move' ? pickable : pickable.filter((f) => !byName[f.name]?.role), lastPick[picker])}
+      onclose={() => (picker = null)} onpick={(name) => { const kind = picker; picker = null; if (kind === 'go') return go(name); lastPick[kind] = name; act(kind, name) }} />
   {/if}
 
-  {#if toast}
-    <div class="toast" class:error={toast.error} role={toast.error ? 'alert' : 'status'} onmouseenter={() => clearTimeout(flash.t)} onmouseleave={later}>
-      <span>{toast.text}</span>
-      {#if toast.action}<button onclick={() => { toast.fn(); toast = null }}>{toast.action}</button>{/if}
-    </div>
-  {/if}
+  <!-- Always present, so screen readers announce text that appears in it. -->
+  <div class="toasts" role="status">
+    {#if toast}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="toast" onmouseenter={() => clearTimeout(flash.t)} onmouseleave={later} onfocusin={() => clearTimeout(flash.t)} onfocusout={later}>
+        <span title={toast.text}>{toast.text}</span>
+        {#if toast.action}<button onclick={runToast}>{toast.action}</button>{/if}
+      </div>
+    {/if}
+    {#if trouble}
+      <div class="toast error" role="alert">
+        <span title={trouble.text}>{trouble.text}</span>
+        <button onclick={settle}>{trouble.action}</button>
+      </div>
+    {/if}
+  </div>
 
   {#if menu}
-    <div class="menu" role="menu" use:flip style:left="{menu.x}px" style:top="{menu.y}px">
+    <div class="menu" role="menu" tabindex="-1" onkeydown={menuKey} onfocusout={(e) => e.relatedTarget && !e.currentTarget.contains(e.relatedTarget) && (menu = null)} use:flip style:left="{menu.x}px" style:top="{menu.y}px">
       <button role="menuitem" onclick={() => newLabel(menu.path)}>New label inside…</button>
       {#if menu.folder}
         <button role="menuitem" onclick={() => renameLabel(menu.path)}>Rename…</button>
@@ -989,10 +1161,11 @@
   {#if snoozing}
     <!-- Every button submits; its value is the wake time, or "custom" for the field. -->
     <dialog class="ask" use:modal onclose={snoozed} aria-label="Snooze">
-      <form method="dialog">
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <form method="dialog" onkeydown={(e) => e.target.tagName !== 'INPUT' && e.currentTarget.querySelectorAll('.presets button')[e.key - 1]?.click()}>
         <p>Snooze until</p>
         <div class="presets">
-          {#each presets() as [text, t]}<button value={t}><span>{text}</span><span class="muted">{when(t)}</span></button>{/each}
+          {#each presets() as [text, t], i}<button value={t}><span><span class="muted">{i + 1}</span>&ensp;{text}</span><span class="muted">{when(t)}</span></button>{/each}
         </div>
         <label class="pick-time">Pick a date and time <input type="datetime-local" bind:value={snoozeAt} /></label>
         <p class="muted hint">Lightmail must be running for snoozed mail to come back; if it's closed, the mail returns when you next open it.</p>
@@ -1020,12 +1193,14 @@
 <style>
   .app {
     display: grid;
-    grid-template-columns: var(--side-w) var(--list-w) 1fr;
+    /* Dragged widths give way when the window is small or zoomed. */
+    --side: min(var(--side-w), calc(22vw / var(--scale, 1)));
+    grid-template-columns: var(--side) min(var(--list-w), calc(46vw / var(--scale, 1))) minmax(0, 1fr);
     height: calc(100vh / var(--scale, 1)); /* zoom shrinks vh; undo it */
   }
-  .app.wide { grid-template-columns: var(--side-w) 1fr; }
+  .app.wide { grid-template-columns: var(--side) minmax(0, 1fr); }
   /* Table layout: the list spans the width above the message. */
-  .app.table:not(.wide) { grid-template-columns: var(--side-w) 1fr; grid-template-rows: auto minmax(0, 1fr); }
+  .app.table:not(.wide) { grid-template-columns: var(--side) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .app.table:not(.wide) .side { grid-row: span 2; }
   .app.table:not(.wide) .list {
     height: var(--list-h, calc(42vh / var(--scale, 1))); max-height: calc(85vh / var(--scale, 1));
@@ -1038,13 +1213,15 @@
     padding: 16px 8px 8px; border-right: 1px solid var(--rule);
   }
   .scroll { flex: 1; overflow-y: auto; min-height: 0; }
-  .branch { display: flex; align-items: center; }
+  .branch { display: flex; align-items: center; position: relative; }
   .branch.tree { padding-left: calc(18px + var(--depth) * 12px); }
-  .twisty { flex: none; width: 18px; padding: 0; margin-left: -18px; color: var(--muted); font-size: 15px; line-height: 1; transform: rotate(90deg); }
+  .branch.tree:has(.twisty) { padding-left: calc(24px + var(--depth) * 12px); }
+  .branch.tree:has(.twisty) .row { padding-left: 4px; }
+  .twisty { flex: none; width: 24px; min-height: 24px; padding: 0; margin-left: -24px; color: var(--muted); font-size: 15px; line-height: 1; transform: rotate(90deg); }
   .twisty.shut { transform: none; }
   .gap { height: 12px; }
   .labels-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 4px 2px 10px; }
-  .labels-head button { padding: 0 6px; color: var(--muted); font-size: 16px; line-height: 1.2; }
+  .labels-head button { min-width: 24px; min-height: 24px; padding: 0; color: var(--muted); font-size: 16px; line-height: 1.2; }
   .menu {
     position: fixed; z-index: 15; display: flex; flex-direction: column; min-width: 180px; padding: 4px 0;
     background: var(--paper); border: 1px solid var(--rule); border-radius: 6px;
@@ -1059,8 +1236,10 @@
   .row.on { background: var(--paper); }
   .row.sender { content-visibility: auto; contain-intrinsic-size: auto 28px; }
   .row.virtual { color: var(--muted); }
-  .more { flex: none; padding: 0 6px; color: var(--muted); opacity: 0; }
+  /* The ⋯ takes the count's place, so counts line up down the sidebar. */
+  .more { position: absolute; right: 4px; min-width: 24px; min-height: 24px; padding: 0; color: var(--muted); opacity: 0; }
   .branch:hover .more, .more:focus-visible { opacity: 1; }
+  .branch.tree:hover .n, .branch.tree:has(.more:focus-visible) .n { visibility: hidden; }
   .row.drop { background: var(--drop); box-shadow: inset 0 0 0 1px var(--focus); }
   .n { color: var(--muted); font-variant-numeric: tabular-nums; }
   .senders-head { display: flex; align-items: center; gap: 8px; padding: 20px 10px 6px; }
@@ -1086,11 +1265,13 @@
   .pick-time { display: flex; flex-direction: column; gap: 4px; }
   .hint { font-size: 12px; }
 
-  .main { overflow-y: auto; min-height: 0; min-width: 0; scrollbar-gutter: stable; } /* fixed width while a message is measured */
+  .main { overflow-y: auto; min-height: 0; min-width: 0; scrollbar-gutter: stable; container-type: size; } /* fixed width while a message is measured */
+  .main:focus-visible { outline: none; }
   .empty { padding: 32px 24px; }
   .bulk { max-width: 820px; margin: var(--sheet-m) auto; padding: var(--head-p); display: flex; flex-direction: column; gap: 12px; align-items: flex-start; }
   .bulk h1 { font: 500 var(--h1-size)/1.15 var(--serif); margin: 0; }
-  .bulk .actions { display: flex; flex-wrap: wrap; gap: 4px; margin-left: -8px; }
+  .bulk .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  .bulk .actions button { border: 1px solid var(--rule); }
 
   /* The one bold moment: a small ink chip carries the dragged messages. */
   .dragchip {
@@ -1098,12 +1279,16 @@
     background: var(--ink); color: var(--paper); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
 
-  .toast {
+  .toasts {
     position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 20;
-    display: flex; gap: 12px; align-items: center; max-width: 70vw;
+    display: flex; flex-direction: column; align-items: center; gap: 8px; width: max-content; max-width: 70vw; pointer-events: none;
+  }
+  .toast {
+    display: flex; gap: 12px; align-items: center; pointer-events: auto;
     background: var(--ink); color: var(--paper); padding: 8px 14px; border-radius: 6px;
   }
-  .toast span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .toast span { overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; }
+  .toast button { flex: none; }
   .toast button { color: var(--paper); text-decoration: underline; }
   .toast button:hover { background: transparent; }
   .toast.error { box-shadow: inset 4px 0 #d93025; padding-left: 18px; } /* the toast inverts the theme, so --warn would be wrong */
@@ -1119,7 +1304,7 @@
   .buttons { display: flex; justify-content: flex-end; gap: 8px; }
   .buttons button { border: 1px solid var(--rule); }
   .buttons .primary { background: var(--ink); color: var(--paper); border-color: var(--ink); }
-  .help { max-height: 85vh; }
+  .help { max-height: calc(85vh / var(--scale, 1)); }
   .help > div { padding: 20px 24px; }
   .help h2 { font: 500 22px/1.2 var(--serif); margin: 0 0 12px; }
   .help table { border-collapse: collapse; }
@@ -1127,4 +1312,7 @@
   .help td:first-child { padding-right: 24px; white-space: nowrap; }
   .help p { margin: 12px 0 0; max-width: 46ch; font-size: 13px; }
   kbd { font: inherit; font-weight: 600; }
+  @media (forced-colors: active) {
+    .row.on, .layout button.on, .threads.on { outline: 2px solid Highlight; outline-offset: -2px; }
+  }
 </style>

@@ -1,11 +1,12 @@
 <script>
   import { onDestroy } from 'svelte'
+  import { hour12 } from './MailList.svelte'
   import { OpenLink } from '../wailsjs/go/main/App'
 
   // actions: [{ label, key, run }] for this message, built by App so the bulk panel shares them.
   // thread is msg's conversation, oldest first; onthread opens one of its messages.
-  let { msg, actions, chips, onkey, zoom, onzoom, onsave, onattach, onimages, onerror, thread, onthread, onunsubscribe } = $props()
-  const short = (s) => new Date(s * 1000).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+  let { msg, actions, chips, onkey, zoom, onzoom, onsave, onattach, onimages, onerror, onretry, thread, onthread, onunsubscribe } = $props()
+  const short = (s) => new Date(s * 1000).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12 })
   const brief = (addresses) => addresses.slice(0, 2).join(', ') + (addresses.length > 2 ? ` +${addresses.length - 2}` : '')
 
   const kb = (n) => (n < 1024 * 1024 ? Math.max(1, Math.round(n / 1024)) + ' KB' : (n / 1024 / 1024).toFixed(1) + ' MB')
@@ -16,7 +17,7 @@
   const inject = `<style>html{background:#fff;overflow:hidden}</style>`
   const srcdoc = $derived(msg.html.includes('</head>') ? msg.html.replace('</head>', inject + '</head>') : inject + msg.html)
 
-  const date = $derived(new Date(msg.date * 1000).toLocaleString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }))
+  const date = $derived(new Date(msg.date * 1000).toLocaleString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12 }))
 
   // Size the frame to its content so the pane scrolls, not the frame. Zoom is applied
   // inside the frame; fixed-width mail zoomed past the pane widens it instead of clipping.
@@ -72,7 +73,7 @@
     observer.observe(doc.body)
     doc.addEventListener('wheel', onwheel, { passive: false })
     doc.addEventListener('click', (e) => {
-      const a = e.target.closest?.('a')
+      const a = e.target.closest?.('a, area')
       if (a) {
         e.preventDefault()
         const href = (a.getAttribute('href') ?? a.getAttribute('xlink:href') ?? '').trim()
@@ -129,11 +130,9 @@
       </div>
     {/if}
     <div class="actions">
-      {#each actions as a (a.label)}<button onclick={a.run} title="{a.label} ({a.key})">{a.label}</button>{/each}
-      <span class="right">
-        {#if !msg.error && !msg.loading}<button onclick={onsave} title="Save as HTML (Shift+S)">Save as HTML</button>{/if}
-        {#if zoom !== 100}<button class="muted zoom" onclick={() => onzoom(0)} title="Reset zoom (Ctrl+0)">{zoom}%</button>{/if}
-      </span>
+      {#each actions as a (a.key || a.label)}<button onclick={a.run} title={a.key ? `${a.label} (${a.key})` : a.label}>{a.label}</button>{/each}
+      <button onclick={onsave} disabled={!!msg.error || msg.loading} title="Save as HTML (Shift+S)" aria-label="Save as HTML">Save</button>
+      {#if zoom !== 100}<button class="muted zoom" onclick={() => onzoom(0)} title="Reset zoom (Ctrl+0)">{zoom}%</button>{/if}
     </div>
   </header>
 
@@ -155,7 +154,7 @@
   {/if}
   <div class="body" {onwheel}>
     {#if msg.error}
-      <p class="error">{msg.error}</p>
+      <p class="error">{msg.error} <button onclick={onretry}>Try again</button></p>
     {:else if msg.loading}
       <p class="error loading">Downloading the message…</p>
     {:else}
@@ -175,8 +174,8 @@
     font: 500 var(--h1-size)/1.15 var(--serif); font-optical-sizing: auto; letter-spacing: -0.01em;
     margin: 0 0 10px; text-wrap: balance;
   }
-  .by { margin: 0 0 12px; }
-  .recipients { margin: 0 0 12px; overflow-wrap: anywhere; max-height: 20vh; overflow-y: auto; }
+  .by { margin: 0 0 6px; }
+  .recipients { margin: 0 0 10px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; max-height: 20vh; overflow-y: auto; }
   .recipients summary { cursor: pointer; }
   .recipients p { margin: 4px 0; }
   .who { color: var(--ink); }
@@ -189,8 +188,9 @@
   .files button { border-left: 1px solid var(--rule); border-radius: 0; padding: 3px 10px; }
   .files .muted { font-size: 12px; margin-left: 4px; }
   .chip { font-size: 12px; padding: 1px 8px; border-radius: 10px; background: var(--chrome); color: var(--muted); }
-  .actions { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-left: -8px; }
-  .right { margin-left: auto; display: flex; align-items: center; gap: 4px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; }
+  .actions button { padding: 3px 6px; font-size: 13px; white-space: nowrap; border: 1px solid var(--rule); }
+  .actions button:disabled { opacity: 0.5; cursor: default; }
   .zoom { font-size: 12px; font-variant-numeric: tabular-nums; }
   .body { position: relative; }
   .unsub { margin-left: 8px; padding: 0 4px; font-size: 12px; color: inherit; text-decoration: underline; }
@@ -205,8 +205,30 @@
     border-top: 1px solid var(--rule); font-size: 13px;
   }
   .blocked .muted { margin-right: auto; }
-  .blocked button { border: 1px solid var(--rule); }
+  .blocked button, .error button { border: 1px solid var(--rule); }
   .error { margin: 0; padding: 16px 40px 24px; border-top: 1px solid var(--rule); color: var(--muted); }
+  /* In a small pane the pinned header would hide the message, so it scrolls away instead. */
+  @container (max-height: 620px) or (max-width: 420px) {
+    header { position: static; }
+  }
+  @container (max-height: 400px) {
+    .sheet { margin-top: 8px; }
+    header { padding: 12px 24px 10px; }
+    h1 { font-size: 20px; margin-bottom: 4px; }
+    .by, .recipients, .extra { margin-bottom: 4px; }
+    .thread { max-height: 56px; padding: 4px 16px; }
+  }
+  @container (max-width: 420px) {
+    header { padding: 16px 20px 12px; }
+    h1 { font-size: 22px; }
+    .files li { width: 100%; }
+    .files .name { flex: 1; max-width: none; }
+    .thread { padding: 4px 12px; }
+    .blocked, .error { padding-left: 20px; padding-right: 20px; }
+  }
+  @media (forced-colors: active) {
+    .thread .on { outline: 2px solid Highlight; outline-offset: -2px; }
+  }
   /* Only says so when the download is slow; a cached body arrives before this shows. */
   .loading { opacity: 0; animation: show 0s 400ms forwards; }
   @keyframes show { to { opacity: 1; } }

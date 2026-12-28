@@ -62,6 +62,10 @@ export function OpenLink(arg1) {
   return window['go']['main']['App']['OpenLink'](arg1);
 }
 
+export function Prefetch(arg1, arg2) {
+  return window['go']['main']['App']['Prefetch'](arg1, arg2);
+}
+
 export function RenameLabel(arg1, arg2) {
   return window['go']['main']['App']['RenameLabel'](arg1, arg2);
 }
@@ -112,6 +116,10 @@ export function Spam(arg1, arg2) {
 
 export function Sync() {
   return window['go']['main']['App']['Sync']();
+}
+
+export function SyncFolder(arg1) {
+  return window['go']['main']['App']['SyncFolder'](arg1);
 }
 
 export function Thread(arg1) {

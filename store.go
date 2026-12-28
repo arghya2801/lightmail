@@ -171,6 +171,7 @@ CREATE INDEX IF NOT EXISTS messages_date ON messages(date);
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread);
 CREATE INDEX IF NOT EXISTS messages_reply ON messages(in_reply_to);
 CREATE INDEX IF NOT EXISTS messages_sender ON messages(from_addr);
+CREATE INDEX IF NOT EXISTS messages_unchecked ON messages(id) WHERE has_attachment=-1;
 CREATE TABLE IF NOT EXISTS bodies(id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, raw BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS message_labels(
   message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, label TEXT NOT NULL, uid INTEGER NOT NULL,
@@ -193,13 +194,15 @@ type Store struct {
 	touched map[int64]uint64 // message id -> seq of its latest local change
 }
 
-// touch records a local change to message id, before it is written, so a
-// reconcile that read the server earlier knows its answer is stale for id.
-func (s *Store) touch(id int64) {
+// touch records a local change to messages, before it is written, so a
+// reconcile that read the server earlier knows its answer is stale for them.
+func (s *Store) touch(ids ...int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.seq++
-	s.touched[id] = s.seq
+	for _, id := range ids {
+		s.touched[id] = s.seq
+	}
 }
 
 // mark returns a point to compare later changes against. Older entries can't
@@ -223,11 +226,14 @@ const schemaVersion = 6
 func openStore(path string) (*Store, error) {
 	// WAL lets the list read while a sync writes. Pragmas are per connection, so
 	// they go in the DSN; immediate transactions take the write lock up front
-	// and wait for it, rather than failing when two writers meet.
-	db, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_txlock=immediate")
+	// and wait for it, rather than failing when two writers meet. With WAL,
+	// synchronous=NORMAL (1) skips the disk flush per change: a power cut can lose
+	// the last few changes but can't damage the file.
+	db, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=synchronous(1)&_pragma=mmap_size(268435456)&_txlock=immediate")
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxIdleConns(4) // a reopened connection starts by parsing the schema again
 	var v, tables int
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
 		db.Close()
@@ -459,7 +465,7 @@ type Folder struct {
 }
 
 // insertHeader adds m (deduped by Message-ID) and records it at uid in label.
-func insertHeader(tx *sql.Tx, m *Msg, label string, uid uint32) error {
+func insertHeader(tx execer, m *Msg, label string, uid uint32) error {
 	to, _ := json.Marshal(m.ToAddrs)
 	cc, _ := json.Marshal(m.CcAddrs)
 	var attachment any = m.HasAttachment
@@ -496,7 +502,7 @@ func insertHeader(tx *sql.Tx, m *Msg, label string, uid uint32) error {
 // that arrived before it. Threads follow In-Reply-To, so a reply whose parent
 // isn't in any synced folder starts a conversation of its own.
 // ponytail: In-Reply-To chains only; Gmail's X-GM-THRID would also join those, once go-imap can fetch it.
-func linkThread(tx *sql.Tx, id int64, messageID, inReplyTo string) error {
+func linkThread(tx execer, id int64, messageID, inReplyTo string) error {
 	var t int64
 	if err := tx.QueryRow(`UPDATE messages SET in_reply_to=?2, thread=CASE thread WHEN 0 THEN id ELSE thread END
 		WHERE id=?1 RETURNING thread`, id, inReplyTo).Scan(&t); err != nil {
@@ -517,6 +523,45 @@ func linkThread(tx *sql.Tx, id int64, messageID, inReplyTo string) error {
 	_, err := tx.Exec(`UPDATE messages SET thread=?1 WHERE thread IN
 		(SELECT thread FROM messages WHERE in_reply_to=?2 AND thread NOT IN (0, ?1))`, t, messageID)
 	return err
+}
+
+type execer interface {
+	Exec(string, ...any) (sql.Result, error)
+	QueryRow(string, ...any) *sql.Row
+}
+
+// preparedTx parses each distinct statement once, which is half the cost of a header.
+type preparedTx struct {
+	*sql.Tx
+	stmts map[string]*sql.Stmt
+}
+
+func (p preparedTx) prepare(q string) (*sql.Stmt, error) {
+	st := p.stmts[q]
+	if st == nil {
+		var err error
+		if st, err = p.Tx.Prepare(q); err != nil {
+			return nil, err
+		}
+		p.stmts[q] = st
+	}
+	return st, nil
+}
+
+func (p preparedTx) Exec(q string, args ...any) (sql.Result, error) {
+	st, err := p.prepare(q)
+	if err != nil {
+		return nil, err
+	}
+	return st.Exec(args...)
+}
+
+func (p preparedTx) QueryRow(q string, args ...any) *sql.Row {
+	st, err := p.prepare(q)
+	if err != nil {
+		return p.Tx.QueryRow(q, args...) // reports the same error
+	}
+	return st.QueryRow(args...)
 }
 
 // setBody caches the raw message found at uid in label and indexes its text.
@@ -840,6 +885,10 @@ func scanMsg(row interface{ Scan(...any) error }, m *Msg, extra ...any) error {
 	return json.Unmarshal([]byte(cc), &m.CcAddrs)
 }
 
+// liveSet is the same as live, but faster when most of the mail has to be checked.
+const liveSet = `m.id IN (SELECT message_id FROM message_labels
+	WHERE label NOT IN (SELECT name FROM folders WHERE role IN ('trash','junk')))`
+
 // threadRows groups the filtered messages by conversation: the newest match
 // stands for each, unread if any match is, starred if any is. Count spans the
 // whole conversation outside Trash and Spam, as in Gmail.
@@ -852,9 +901,19 @@ func (s *Store) List(q Query) ([]Msg, error) {
 	w, args := where(q.Label, q.Sender, q.Search, !q.Threads && keys[0].expr == "m.date")
 	from, cols := `messages m`, msgCols
 	if q.Threads {
-		from += ` JOIN (` + fmt.Sprintf(threadRows, w) + `) r ON r.id=m.id`
-		w = "r.rn=1"
-		cols = `m.id,m.from_name,m.from_addr,m.to_addrs,m.subject,m.date,r.read,r.flagged,m.to_recipients,m.cc_recipients,m.has_attachment>0,
+		read, flagged := "r.read", "r.flagged"
+		if len(keys) == 2 && q.Sender == "" && ftsQuery(q.Search) == "" {
+			// By date alone: walk the date index and stop after a page, rather than group everything first.
+			w, _ = where(q.Label, "", "", true)
+			w = strings.ReplaceAll(w, "?", "?1")
+			match := `EXISTS(SELECT 1 FROM messages n WHERE n.thread=m.thread AND ` + strings.ReplaceAll(w, "m.id", "n.id") + ` AND `
+			read, flagged = "NOT "+match+"n.read=0)", match+"n.flagged=1)"
+			w += " AND NOT " + match + "(n.date,n.id)>(m.date,m.id))"
+		} else {
+			from += ` JOIN (` + fmt.Sprintf(threadRows, w) + `) r ON r.id=m.id`
+			w = "r.rn=1"
+		}
+		cols = `m.id,m.from_name,m.from_addr,m.to_addrs,m.subject,m.date,` + read + `,` + flagged + `,m.to_recipients,m.cc_recipients,m.has_attachment>0,
 			(SELECT count(*) FROM messages t WHERE t.thread=m.thread AND ` + strings.ReplaceAll(live, "m.id", "t.id") + `)`
 	}
 	offset := q.Offset
@@ -942,6 +1001,9 @@ type Count struct {
 
 func (s *Store) Senders(label string) ([]Count, error) {
 	w, args := where(label, "", "", false)
+	if label == "" {
+		w = liveSet
+	}
 	rows, err := s.db.Query(`SELECT from_addr, max(from_name), count(*), sum(read=0) FROM messages m WHERE `+w+
 		` GROUP BY from_addr ORDER BY 2 COLLATE NOCASE, from_addr`, args...)
 	if err != nil {
@@ -961,9 +1023,11 @@ func (s *Store) Senders(label string) ([]Count, error) {
 
 // Folders returns every server folder with local message counts.
 func (s *Store) Folders() ([]Folder, error) {
-	rows, err := s.db.Query(`SELECT f.name, f.role, count(m.id), coalesce(sum(m.read=0),0) FROM folders f
-		LEFT JOIN message_labels l ON l.label=f.name LEFT JOIN messages m ON m.id=l.message_id
-		GROUP BY f.name ORDER BY f.name COLLATE NOCASE, f.name`)
+	// Totals come from the label index alone; only unread messages are looked up.
+	rows, err := s.db.Query(`SELECT f.name, f.role, (SELECT count(*) FROM message_labels WHERE label=f.name), coalesce(u.n,0)
+		FROM folders f LEFT JOIN (SELECT l.label, count(*) n FROM messages m CROSS JOIN message_labels l ON l.message_id=m.id
+			WHERE m.read=0 GROUP BY l.label) u ON u.label=f.name
+		ORDER BY f.name COLLATE NOCASE, f.name`)
 	if err != nil {
 		return nil, err
 	}
@@ -1000,12 +1064,7 @@ func (s *Store) setFlags(ids []int64, flag string, value bool) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	s.mu.Lock()
-	s.seq++
-	for _, id := range ids {
-		s.touched[id] = s.seq
-	}
-	s.mu.Unlock()
+	s.touch(ids...)
 	j, _ := json.Marshal(ids)
 	tx, err := s.db.Begin()
 	if err != nil {

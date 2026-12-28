@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -120,12 +121,33 @@ func expunge(ss *session, folder string, uids []imap.UID) error {
 	return ss.cl.UIDExpunge(set).Close()
 }
 
+// labelled returns the ids that are in label.
+func (s *Store) labelled(ids []int64, label string) (map[int64]bool, error) {
+	j, _ := json.Marshal(ids)
+	rows, err := s.db.Query(`SELECT message_id FROM message_labels WHERE label=? AND message_id IN (SELECT value FROM json_each(?))`, label, string(j))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
 // relabel applies one finished server change to the cache: id left from (if
 // any) and, when to is synced and its UID known, arrived there.
 func (s *Store) relabel(moves []Moved, synced []string) error {
-	for _, m := range moves {
-		s.touch(m.ID)
+	ids := make([]int64, len(moves))
+	for i, m := range moves {
+		ids[i] = m.ID
 	}
+	s.touch(ids...)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -232,8 +254,13 @@ func (a *App) Move(ids []int64, from, to string) ([]Moved, error) {
 }
 
 // AddLabel files messages under to as well, leaving them where they are.
+// Those already there are left out, so Undo won't take a label they had before.
 func (a *App) AddLabel(ids []int64, to string) ([]Moved, error) {
-	return moveResult(a.move(ids, "", to, true))
+	have, err := a.store.labelled(ids, to)
+	if err != nil {
+		return nil, err
+	}
+	return moveResult(a.move(slices.DeleteFunc(slices.Clone(ids), func(id int64) bool { return have[id] }), "", to, true))
 }
 
 // Archive takes messages out of from (normally the Inbox). In Gmail that is a
@@ -245,6 +272,13 @@ func (a *App) Archive(ids []int64, from string) ([]Moved, error) {
 func (a *App) archive(ids []int64, from string) ([]Moved, error) {
 	if from == "" {
 		from = a.store.roleFolder("inbox")
+		in, err := a.store.labelled(ids, from)
+		if err != nil {
+			return nil, err
+		}
+		if len(in) > 0 { // search results mix in mail that is archived already
+			ids = slices.DeleteFunc(slices.Clone(ids), func(id int64) bool { return !in[id] })
+		}
 	}
 	to := a.store.roleFolder("all")
 	if to == "" {
@@ -330,6 +364,9 @@ func (a *App) Undo(moves []Moved) error {
 			}
 			uids := make([]imap.UID, len(batch))
 			for i, m := range batch {
+				// Undone and redone since, it has a newer UID than the first move recorded.
+				a.store.db.QueryRow(`SELECT l.uid FROM message_labels l JOIN label_state st ON st.label=l.label
+					WHERE l.message_id=? AND l.label=? AND st.uidvalidity=?`, m.ID, m.To, m.Validity).Scan(&m.UID)
 				uids[i] = imap.UID(m.UID)
 			}
 			changed := make([]Moved, 0, len(batch))
@@ -350,7 +387,7 @@ func (a *App) Undo(moves []Moved) error {
 			var restored []Moved
 			for i, m := range batch {
 				uid := uint32(dest[uids[i]])
-				if g.from != "" && validity != 0 && uid == 0 {
+				if g.from != "" && uid == 0 {
 					continue
 				}
 				back := Moved{ID: m.ID, From: g.to, To: g.from, UID: uid, Validity: validity}

@@ -4,12 +4,13 @@
 
 <script>
   import { onMount } from 'svelte'
+  import { info as buildInfo } from '../../wails.json'
   import { GetConfig, SaveConfig, ServerFolders, ChooseSaveDir } from '../wailsjs/go/main/App'
   import { BrowserOpenURL } from '../wailsjs/runtime/runtime'
 
   // look is the live appearance, owned by App so keyboard zoom and this page agree.
   // dirty tells App there are unsaved edits, so leaving can ask first.
-  let { onsaved, look, onlook, dirty = $bindable(false) } = $props()
+  let { onsaved, onback, look, onlook, dirty = $bindable(false) } = $props()
   let cfg = $state(null)
   let serverLabels = $state([])
   let filter = $state('')
@@ -25,8 +26,9 @@
   let shown = $derived(
     [...new Set([...(cfg?.labels ?? []), ...serverLabels])]
       .filter((l) => l.toLowerCase().includes(filter.toLowerCase()))
-      .sort((a, b) => a.localeCompare(b)),
+      .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b)),
   )
+  const rank = (l) => (l === 'INBOX' ? 0 : l.startsWith('[') ? 1 : 2) // Inbox, then Gmail's own, then the user's
 
   onMount(async () => {
     cfg = await GetConfig()
@@ -52,9 +54,21 @@
     cfg.labels = cfg.labels.includes(l) ? cfg.labels.filter((x) => x !== l) : [...cfg.labels, l]
   }
 
+  // Gmail's own folders without their IMAP dressing, as the sidebar names them.
+  const shownName = (l) => (l === 'INBOX' ? 'Inbox' : l.replace(/^\[(Gmail|Google Mail)\]\//, ''))
+  // Enter loads the labels until some are picked; after that it saves.
+  function enter(e) {
+    if (e.key !== 'Enter' || cfg.labels.length || busy || !cfg.user || !cfg.password) return
+    e.preventDefault()
+    loadLabels()
+  }
+
   async function pickDir() {
-    const d = await ChooseSaveDir()
-    if (d) cfg.saveDir = d
+    try {
+      cfg.saveDir = (await ChooseSaveDir()) || cfg.saveDir
+    } catch (e) {
+      saveError = "Couldn't open the folder picker. " + e
+    }
   }
 
   async function save(e) {
@@ -79,16 +93,22 @@
 
 {#if cfg}
   <form class="settings" onsubmit={save}>
-    <h1>Settings</h1>
+    <div class="top">
+      <div>
+        <h1>Settings</h1>
+        <p class="hint muted">Lightmail v{buildInfo.productVersion}</p>
+      </div>
+      {#if onback}<button type="button" onclick={onback} title="Back to mail (Esc)">Back to mail</button>{/if}
+    </div>
 
     {#if !cfg.password}
       <p>Connect your Gmail account to start. Lightmail syncs the labels you pick.</p>
     {/if}
 
-    <label>Gmail address <input type="email" bind:value={cfg.user} required autocomplete="username" /></label>
+    <label>Gmail address <!-- svelte-ignore a11y_autofocus --><input type="email" bind:value={cfg.user} onkeydown={enter} autofocus={!cfg.user} required autocomplete="username" /></label>
     <label>
       App password
-      <input type="password" bind:value={cfg.password} required autocomplete="current-password" />
+      <input type="password" bind:value={cfg.password} onkeydown={enter} required autocomplete="current-password" />
       <span class="hint muted">
         Not your normal password. Create one at
         <a href="https://myaccount.google.com/apppasswords" onclick={(e) => { e.preventDefault(); BrowserOpenURL(e.currentTarget.href) }}>myaccount.google.com/apppasswords</a>
@@ -103,12 +123,14 @@
         <button type="button" onclick={loadLabels} disabled={busy || !cfg.user || !cfg.password}>
           {busy ? 'Loading labels…' : serverLabels.length ? 'Reload labels' : 'Load labels from Gmail'}
         </button>
+        {#if !cfg.user || !cfg.password}<span class="hint muted">Enter your address and app password first.</span>{/if}
         {#if serverLabels.length}<input placeholder="Filter labels" bind:value={filter} aria-label="Filter labels" />{/if}
       </div>
+      {#if serverLabels.length}<p class="hint muted">All Mail and Important only repeat mail from your other labels, so they start unticked.</p>{/if}
       {#if error}<p class="error" role="alert">{error}</p>{/if}
       <div class="labels">
         {#each shown as l (l)}
-          <label class="check"><input type="checkbox" checked={cfg.labels.includes(l)} onchange={() => toggle(l)} /> {l}</label>
+          <label class="check"><input type="checkbox" checked={cfg.labels.includes(l)} onchange={() => toggle(l)} /> <span title={l}>{shownName(l)}</span></label>
         {/each}
       </div>
     </fieldset>
@@ -129,11 +151,11 @@
     {/if}
 
     <label>
-      Save folder
+      Folder for saved messages
       <span class="dir"><input bind:value={cfg.saveDir} /><button type="button" onclick={pickDir}>Choose…</button></span>
       <span class="hint muted">Messages you save as HTML go here.</span>
     </label>
-    <label>Check for new mail every <span class="dir"><input class="mins" type="number" min="1" bind:value={cfg.syncMinutes} /> minutes</span></label>
+    <label>Check for new mail every <span class="dir"><input class="mins" type="number" min="1" max="1440" bind:value={cfg.syncMinutes} /> minutes</span></label>
 
     <fieldset>
       <legend>Appearance</legend>
@@ -157,10 +179,10 @@
           {/each}
         </div>
       </div>
-      <span class="hint muted">Compact fits more mail on screen: narrower panes and tighter rows. Cards lists mail beside the open message; Table shows sender, subject and date in columns above it (the buttons beside the search box switch too). Click a column heading above the list to sort by it; Shift+click adds it as another level (again to reverse it, a third time to remove it). Zoom scales the whole app; Ctrl+Shift+Plus / Minus / 0 work anywhere. Changes apply immediately.</span>
+      <span class="hint muted">Compact fits more mail on screen: narrower panes and tighter rows. Cards lists mail beside the open message; Table shows sender, subject and date in columns above it (the buttons beside the search box switch too). Zoom scales the whole app. Changes apply immediately.</span>
     </fieldset>
 
-    <div>
+    <div class="save">
       <button class="primary" type="submit" disabled={saving || !cfg.labels.length}>Save and sync</button>
       {#if !cfg.labels.length}<span class="hint muted">Pick at least one label to sync.</span>{/if}
       {#if saveError}<p class="error" role="alert">{saveError}</p>{/if}
@@ -173,13 +195,15 @@
   h1 { font: 500 36px/1.1 var(--serif); font-optical-sizing: auto; margin: 0; }
   p { margin: 0; }
   label:not(.check) { display: flex; flex-direction: column; gap: 4px; font-weight: 500; }
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .save { position: sticky; bottom: 0; margin: 0 -8px; padding: 12px 8px; background: var(--chrome); border-top: 1px solid var(--rule); }
   .hint { font-weight: 400; font-size: 13px; }
   .hint a { color: inherit; }
   fieldset { border: 0; padding: 0; margin: 0; }
   legend { font-weight: 500; padding: 0; margin-bottom: 6px; }
-  .labels-tools { display: flex; gap: 8px; }
+  .labels-tools { display: flex; align-items: center; gap: 8px; }
   .labels-tools input { flex: 1; }
-  .labels { max-height: 260px; overflow-y: auto; margin-top: 8px; display: flex; flex-direction: column; }
+  .labels { margin-top: 8px; display: flex; flex-direction: column; }
   .look { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; align-items: center; margin-bottom: 6px; }
   .seg { display: flex; flex-wrap: wrap; gap: 4px; }
   .seg label {

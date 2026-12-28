@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -38,8 +39,13 @@ type App struct {
 	inboxPending atomic.Bool
 	dial         func() (*imapclient.Client, error) // swapped in tests
 
-	connMu sync.Mutex // guards conn, the connection for clicks (open, move, flags)
-	conn   *session
+	connMu   sync.Mutex // guards conn, the connection for clicks (open, move, flags)
+	conn     *session
+	connUsed int64 // Unix time; the wall clock, so sleep counts
+
+	prefetching atomic.Int64 // number of the newest Prefetch call
+	viewing     atomic.Value // the folder opened last
+	labelLocks  sync.Map     // folder to *sync.Mutex, so two syncs never work on one folder
 
 	statusMu sync.Mutex
 	status   SyncStatus // last one emitted
@@ -73,13 +79,42 @@ func (a *App) startup(ctx context.Context) {
 	}()
 	go a.watchInbox()
 	go a.wakeSnoozed()
+	go a.keepWarm()
 	go func() {
+		a.firstSync()
 		for {
-			a.Sync()
 			m := max(a.config().SyncMinutes, 1)
-			time.Sleep(time.Duration(m) * time.Minute)
+			time.Sleep(time.Duration(min(m, 24*60)) * time.Minute)
+			a.Sync()
 		}
 	}()
+}
+
+// firstSync is the sync at launch: just the Inbox, or everything on a new
+// profile. Other folders sync when opened.
+func (a *App) firstSync() {
+	if slices.Contains(a.config().Labels, a.store.roleFolder("inbox")) {
+		a.syncInbox()
+	} else {
+		a.Sync()
+	}
+}
+
+// keepWarm signs in ahead of the first click and keeps that connection from
+// going idle, so opening a folder doesn't wait for a new one.
+func (a *App) keepWarm() {
+	noop := func(ss *session) error { return ss.cl.Noop().Wait() }
+	for open := a.config().Password != ""; ; {
+		if open {
+			if err := a.imap(noop); err != nil {
+				log.Printf("keep connection open: %v", err)
+			}
+		}
+		time.Sleep(45 * time.Second)
+		a.connMu.Lock()
+		open = a.conn != nil // once lost, the next click signs in again
+		a.connMu.Unlock()
+	}
 }
 
 func (a *App) config() Config {
@@ -97,6 +132,20 @@ func (a *App) saveDir() string {
 		d = filepath.Join(a.dir, d)
 	}
 	return d
+}
+
+// dialogDir is where file dialogs start: Windows refuses to open one in a
+// folder that doesn't exist yet, and "" lets it pick.
+func (a *App) dialogDir() string {
+	if d := a.saveDir(); isDir(d) {
+		return d
+	}
+	return ""
+}
+
+func isDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }
 
 func cmpHost(host string) string {
@@ -145,20 +194,28 @@ func (a *App) SaveConfig(c Config) error {
 		c.Host = "imap.gmail.com:993"
 	}
 	a.mu.Lock()
+	hasMail := false
+	if a.store != nil {
+		if err := a.store.db.QueryRow("SELECT EXISTS(SELECT 1 FROM messages) OR EXISTS(SELECT 1 FROM label_state)").Scan(&hasMail); err != nil {
+			a.mu.Unlock()
+			return err
+		}
+	}
 	if a.cfg.User != "" && (!strings.EqualFold(strings.TrimSpace(a.cfg.User), strings.TrimSpace(c.User)) ||
 		!strings.EqualFold(cmpHost(a.cfg.Host), cmpHost(c.Host))) {
-		a.mu.Unlock()
-		return errors.New("use a separate LIGHTMAIL_DATA profile for a different mail account")
-	}
-	if a.cfg.User == "" && a.store != nil {
-		var hasMail bool
-		if err := a.store.db.QueryRow("SELECT EXISTS(SELECT 1 FROM messages)").Scan(&hasMail); err != nil || hasMail {
+		// A mistyped address never signed in, so it left nothing behind and can be corrected.
+		if a.store == nil || hasMail || !a.syncing.TryLock() {
 			a.mu.Unlock()
-			if err != nil {
-				return err
-			}
-			return errors.New("this profile contains unassigned mail; use a separate LIGHTMAIL_DATA profile")
+			return errors.New("use a separate LIGHTMAIL_DATA profile for a different mail account")
 		}
+		defer a.syncing.Unlock()
+		if err := os.Remove(filepath.Join(a.dir, "cache-account")); err != nil && !os.IsNotExist(err) {
+			a.mu.Unlock()
+			return err
+		}
+	} else if a.cfg.User == "" && hasMail {
+		a.mu.Unlock()
+		return errors.New("this profile contains unassigned mail; use a separate LIGHTMAIL_DATA profile")
 	}
 	if err := bindCacheAccount(a.dir, c); err != nil {
 		a.mu.Unlock()
@@ -242,12 +299,13 @@ func (a *App) ServerFolders(user, password string) ([]ServerFolder, error) {
 }
 
 func (a *App) ChooseSaveDir() (string, error) {
-	return runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: "Folder for saved emails", DefaultDirectory: a.saveDir()})
+	return runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: "Folder for saved emails", DefaultDirectory: a.dialogDir()})
 }
 
 // imap runs f on the shared connection for user actions, dialing when there is
 // none. A dropped connection (Gmail closes idle ones) is redialed once; a
-// server refusal (NO/BAD) is returned as is.
+// server refusal (NO/BAD) is returned as is. One unused for a minute is
+// replaced first: after sleep or a network change it may be dead without saying so.
 func (a *App) imap(f func(*session) error) error {
 	return a.imapRun(f, true)
 }
@@ -259,7 +317,19 @@ func (a *App) imapWrite(f func(*session) error) error {
 func (a *App) imapRun(f func(*session) error, retry bool) error {
 	a.connMu.Lock()
 	defer a.connMu.Unlock()
+	defer func() { a.connUsed = time.Now().Unix() }()
+	if a.conn != nil && time.Now().Unix()-a.connUsed > 60 {
+		a.conn.cl.Close()
+		a.conn = nil
+	}
 	for try := 0; ; try++ {
+		if a.conn != nil {
+			select {
+			case <-a.conn.cl.Closed(): // while idle, so nothing was sent on it
+				a.conn = nil
+			default:
+			}
+		}
 		if a.conn == nil {
 			cl, err := a.dial()
 			if err != nil {
@@ -336,6 +406,7 @@ func (a *App) idleInbox() error {
 	if _, err := cl.Select(inbox, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
 		return err
 	}
+	poke() // for mail that arrived while nothing was watching
 	for {
 		idle, err := cl.Idle()
 		if err != nil {
@@ -348,12 +419,14 @@ func (a *App) idleInbox() error {
 			return err
 		case <-changed:
 		}
+		stalled := time.AfterFunc(stallTimeout, func() { cl.Close() })
 		if err := idle.Close(); err != nil {
 			return err
 		}
 		if err := <-ended; err != nil {
 			return err
 		}
+		stalled.Stop()
 		a.inboxChanged()
 	}
 }
@@ -426,6 +499,64 @@ func (a *App) runSync() {
 	}
 }
 
+// syncLabel syncs one folder, after any other sync of it has finished.
+func (a *App) syncLabel(ss *session, label string, progress func(int)) error {
+	mu := a.labelLock(label)
+	mu.Lock()
+	defer mu.Unlock()
+	return a.store.syncLabel(ss, label, progress, a.dial)
+}
+
+func (a *App) labelLock(label string) *sync.Mutex {
+	mu, _ := a.labelLocks.LoadOrStore(label, &sync.Mutex{})
+	return mu.(*sync.Mutex)
+}
+
+// SyncFolder brings a folder up to date when it's opened.
+func (a *App) SyncFolder(label string) {
+	a.viewing.Store(label)
+	a.prefetching.Add(1) // the previous folder's downloads can stop
+	if c := a.config(); c.Password != "" && slices.Contains(c.Labels, label) {
+		go a.syncFolder(label)
+	}
+}
+
+func (a *App) syncFolder(label string) {
+	mu := a.labelLock(label)
+	if !mu.TryLock() {
+		return // already syncing
+	}
+	defer mu.Unlock()
+	started, count := false, 0
+	run := func(ss *session) error {
+		if a.viewing.Load() != label {
+			return nil // another folder was opened while this one waited
+		}
+		started = true
+		a.emit(SyncStatus{Running: true, Label: label})
+		return a.store.syncLabel(ss, label, func(n int) {
+			count = n
+			a.emit(SyncStatus{Running: true, Label: label, Count: n})
+		}, a.dial)
+	}
+	validity, _, checkpoint, err := a.store.syncState(label)
+	if err == nil && validity != 0 && checkpoint != 0 {
+		err = a.imap(run)
+	} else if err == nil { // a first sync can be long, so clicks keep their own connection
+		var cl *imapclient.Client
+		if cl, err = a.dial(); err == nil {
+			ss := &session{cl: cl}
+			err = run(ss)
+			ss.cl.Logout()
+		}
+	}
+	if err != nil {
+		a.emit(SyncStatus{Error: fmt.Sprintf("%s: %v", label, err)})
+	} else if started {
+		a.emit(SyncStatus{Count: count})
+	}
+}
+
 func (a *App) syncOnlyInbox(labels []string) error {
 	inbox := a.store.roleFolder("inbox")
 	if inbox == "" || !slices.Contains(labels, inbox) {
@@ -439,9 +570,12 @@ func (a *App) syncOnlyInbox(labels []string) error {
 	ss := &session{cl: cl}
 	defer func() { ss.cl.Logout() }()
 	count := 0
-	err = a.store.syncLabel(ss, inbox, func(n int) { count = n }, a.dial)
+	err = a.syncLabel(ss, inbox, func(n int) { count = n })
 	if err == nil {
 		a.emit(SyncStatus{Count: count})
+		if err := a.store.prefetchBodies(ss, inbox, prefetchInbox); err != nil {
+			log.Printf("prefetch: %v", err)
+		}
 	}
 	return err
 }
@@ -475,10 +609,10 @@ func (a *App) syncAll(labels []string) error {
 	var syncErrors []error
 	for i, label := range live {
 		done := 0
-		err := a.store.syncLabel(ss, label, func(n int) {
+		err := a.syncLabel(ss, label, func(n int) {
 			done = n
 			a.emit(SyncStatus{Running: true, Label: label, Count: fetched + n})
-		}, a.dial)
+		})
 		fetched += done
 		if err != nil {
 			syncErrors = append(syncErrors, fmt.Errorf("%s: %w", label, err))
@@ -500,16 +634,40 @@ func (a *App) syncAll(labels []string) error {
 	}
 	a.emit(SyncStatus{Count: fetched})
 
-	if inbox := a.store.roleFolder("inbox"); slices.Contains(live, inbox) {
-		uids, err := a.store.missingBodies(inbox)
-		if err == nil {
-			err = a.store.fetchBodies(ss, inbox, uids)
-		}
-		if err != nil {
+	inbox := a.store.roleFolder("inbox")
+	if slices.Contains(live, inbox) {
+		if err := a.store.prefetchBodies(ss, inbox, prefetchInbox); err != nil {
 			log.Printf("prefetch: %v", err)
 		}
 	}
 	return nil
+}
+
+// Prefetch downloads the bodies of messages now on screen, in the background,
+// so opening one doesn't wait. A newer call replaces it.
+func (a *App) Prefetch(ids []int64, label string) { go a.prefetch(ids, label, a.prefetching.Add(1)) }
+
+func (a *App) prefetch(ids []int64, label string, call int64) {
+	left, err := a.store.missingShown(ids, label)
+	for len(left) > 0 && err == nil && a.prefetching.Load() == call {
+		// About prefetchChunk at a time, so a click never waits long.
+		at, size := left[0], 0
+		var uids []imap.UID
+		for len(left) > 0 && left[0].label == at.label && (size == 0 || size+left[0].size <= prefetchChunk) {
+			uids, size = append(uids, imap.UID(left[0].uid)), size+left[0].size
+			left = left[1:]
+		}
+		err = a.imap(func(ss *session) error {
+			if err := openUIDs(ss, at.label, at.validity); err != nil {
+				return err
+			}
+			_, _, err := a.store.readBodies(ss, at.label, uids)
+			return err
+		})
+	}
+	if err != nil {
+		log.Printf("prefetch: %v", err)
+	}
 }
 
 // pushFlags sends queued read/starred changes. Failures stay queued.
@@ -548,25 +706,33 @@ func (a *App) SetFlag(id int64, flag string, value bool) error {
 	return nil
 }
 
-func (a *App) parsedMessage(id int64) (*Msg, error) {
-	b, err := a.store.body(id)
-	if err != nil {
+// cachedMessage reads a downloaded message, or returns nil if it isn't. It
+// parses while unpacking, so attachments never sit in memory whole.
+func (a *App) cachedMessage(id int64) (*Msg, error) {
+	packed, err := a.store.packedBody(id)
+	if packed == nil || err != nil {
 		return nil, err
 	}
-	if b != nil {
-		return parseMsg(b)
+	raw := flate.NewReader(bytes.NewReader(packed))
+	defer raw.Close()
+	return parseReader(raw)
+}
+
+func (a *App) parsedMessage(id int64) (*Msg, error) {
+	if cached, err := a.cachedMessage(id); cached != nil || err != nil {
+		return cached, err
 	}
 	label, uid, validity, err := a.store.bodyLocation(id)
 	if err != nil {
 		return nil, err
 	}
+	var b []byte
 	var parsed *Msg
 	err = a.imap(func(s *session) error {
-		if cached, err := a.store.body(id); cached != nil || err != nil {
-			b = cached
+		var err error
+		if parsed, err = a.cachedMessage(id); parsed != nil || err != nil {
 			return err
 		}
-		var err error
 		b, parsed, err = a.store.fetchBody(s, label, uid, validity)
 		return err
 	})
@@ -685,6 +851,20 @@ func (a *App) Snooze(ids []int64, until int64) ([]Moved, error) {
 		return nil, err
 	}
 	moved, err := a.archive(ids, "")
+	var refused *imap.Error
+	var offline *net.OpError
+	if errors.As(err, &refused) || (errors.As(err, &offline) && offline.Op == "dial") {
+		// These surely stayed in the Inbox; after a dropped connection it's unknown.
+		if err := a.editSnoozed(func(s map[string]int64) {
+			for i, id := range ids {
+				if s[mids[i]] == until && !slices.ContainsFunc(moved, func(m Moved) bool { return m.ID == id }) {
+					delete(s, mids[i])
+				}
+			}
+		}); err != nil {
+			return nil, err
+		}
+	}
 	byID := make(map[int64]string, len(ids))
 	for i, id := range ids {
 		byID[id] = mids[i]
@@ -916,14 +1096,23 @@ func (a *App) SaveAttachment(id int64, i int) (string, error) {
 	err := a.withAttachment(id, i, func(at Attachment, body io.Reader) error {
 		var err error
 		path, err = runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{
-			Title: "Save attachment", DefaultDirectory: a.saveDir(), DefaultFilename: safeName(at.Name),
+			Title: "Save attachment", DefaultDirectory: a.dialogDir(), DefaultFilename: safeName(at.Name),
 		})
 		if err != nil || path == "" {
 			return err
 		}
-		return writeAttachment(path, body)
+		if err := writeAttachment(path, body); err != nil {
+			return err
+		}
+		markDownloaded(path) // best effort: a USB stick's FAT32 can't hold the mark
+		return nil
 	})
 	return path, err
+}
+
+// markDownloaded adds the Mark of the Web, as a browser does.
+func markDownloaded(path string) error {
+	return os.WriteFile(path+":Zone.Identifier", []byte("[ZoneTransfer]\r\nZoneId=3\r\n"), 0o600)
 }
 
 // viewable lists the attachment types that may open in their default app:
@@ -970,7 +1159,7 @@ func (a *App) OpenAttachment(id int64, i int) error {
 		if err := writeAttachment(path, body); err != nil {
 			return err
 		}
-		if err := os.WriteFile(path+":Zone.Identifier", []byte("[ZoneTransfer]\r\nZoneId=3\r\n"), 0o600); err != nil {
+		if err := markDownloaded(path); err != nil {
 			return fmt.Errorf("couldn't mark the file as downloaded, so it wasn't opened: %w", err)
 		}
 		p, err := windows.UTF16PtrFromString(path)

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"crypto/sha256"
+	"crypto/tls"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -23,6 +25,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -31,6 +34,7 @@ import (
 	"github.com/emersion/go-message/mail"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
+	htmlcharset "golang.org/x/net/html/charset"
 )
 
 var clientOpts = &imapclient.Options{WordDecoder: &mime.WordDecoder{CharsetReader: charset.Reader}}
@@ -39,10 +43,15 @@ func dial(c Config, opts *imapclient.Options) (*imapclient.Client, error) {
 	if c.User == "" || c.Password == "" {
 		return nil, errors.New("add your Gmail address and app password in Settings")
 	}
-	cl, err := imapclient.DialTLS(c.Host, opts)
+	tc, err := tls.DialWithDialer(&net.Dialer{Timeout: 30 * time.Second}, "tcp", c.Host, &tls.Config{NextProtos: []string{"imap"}})
 	if err != nil {
 		return nil, fmt.Errorf("connect to %s: %w", c.Host, err)
 	}
+	var conn net.Conn = tc
+	if opts.UnilateralDataHandler == nil { // IDLE is silent on purpose
+		conn = stallConn{tc}
+	}
+	cl := imapclient.New(conn, opts)
 	// Google shows app passwords with spaces; IMAP wants them without.
 	if err := cl.Login(c.User, strings.ReplaceAll(c.Password, " ", "")).Wait(); err != nil {
 		cl.Close()
@@ -50,6 +59,32 @@ func dial(c Config, opts *imapclient.Options) (*imapclient.Client, error) {
 	}
 	return cl, nil
 }
+
+// stallConn gives up on a server that stops answering without closing the
+// connection; imapclient alone would wait for it forever.
+type stallConn struct{ net.Conn }
+
+func (c stallConn) Write(b []byte) (int, error) {
+	c.Conn.SetReadDeadline(time.Now().Add(stallTimeout))
+	return c.Conn.Write(b)
+}
+
+func (c stallConn) SetReadDeadline(t time.Time) error {
+	if t.IsZero() { // imapclient's "no limit", set after every response
+		t = time.Now().Add(5 * stallTimeout)
+	}
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c stallConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		c.Conn.Close() // imapclient would set a new deadline and wait again
+	}
+	return n, err
+}
+
+var stallTimeout = time.Minute // var so tests can shrink it
 
 // session is an IMAP connection that remembers which folder is selected.
 type session struct {
@@ -165,8 +200,9 @@ func (s *Store) syncLabel(ss *session, label string, progress func(int), redial 
 				return err
 			}
 		}
+		prepared := preparedTx{tx, map[string]*sql.Stmt{}}
 		for _, h := range got {
-			if err := insertHeader(tx, h.m, label, h.uid); err != nil {
+			if err := insertHeader(prepared, h.m, label, h.uid); err != nil {
 				return err
 			}
 		}
@@ -180,38 +216,52 @@ func (s *Store) syncLabel(ss *session, label string, progress func(int), redial 
 		got = got[:0]
 		return nil
 	}
+	n := 0
 	if sel.NumMessages > 0 && (sel.UIDNext == 0 || uint32(sel.UIDNext) > last+1) {
-		cmd := ss.cl.Fetch(imap.UIDSet{{Start: imap.UID(last + 1), Stop: 0}}, &imap.FetchOptions{
-			UID: true, Flags: true, Envelope: true, RFC822Size: true, InternalDate: true,
-		})
-		defer cmd.Close()
-		n, high := 0, last
-		for fm := cmd.Next(); fm != nil; fm = cmd.Next() {
-			buf, err := fm.Collect()
+		// Listed first, so each saved batch can move last forward: a server may
+		// answer one big fetch in any order.
+		var uids []imap.UID
+		if next := uint32(sel.UIDNext); next != 0 && next-last-1 <= uint32(batch) {
+			for uid := last + 1; uid < next; uid++ { // few enough to ask for without listing
+				uids = append(uids, imap.UID(uid))
+			}
+		} else {
+			d, err := ss.cl.UIDSearch(&imap.SearchCriteria{UID: []imap.UIDSet{{{Start: imap.UID(last + 1), Stop: 0}}}}, nil).Wait()
 			if err != nil {
 				return err
 			}
-			if uint32(buf.UID) <= last || buf.Envelope == nil { // "n:*" always returns the newest message
-				continue
-			}
-			uid := uint32(buf.UID)
-			high = max(high, uid)
-			got = append(got, hdr{envMsg(buf), uid})
-			if n++; n%batch == 0 {
-				if err := save(); err != nil {
+			uids = slices.DeleteFunc(d.AllUIDs(), func(uid imap.UID) bool { return uint32(uid) <= last }) // "n:*" always returns the newest message
+			slices.Sort(uids)
+		}
+		for chunk := range slices.Chunk(uids, batch) {
+			cmd := ss.cl.Fetch(imap.UIDSetNum(chunk...), &imap.FetchOptions{
+				UID: true, Flags: true, Envelope: true, RFC822Size: true, InternalDate: true,
+			})
+			for fm := cmd.Next(); fm != nil; fm = cmd.Next() {
+				buf, err := fm.Collect()
+				if err != nil {
+					cmd.Close()
 					return err
 				}
-				progress(n)
+				if buf.Envelope != nil && uint32(buf.UID) > last {
+					got = append(got, hdr{envMsg(buf), uint32(buf.UID)})
+					n++
+				}
 			}
+			if err := cmd.Close(); err != nil {
+				return err
+			}
+			last = uint32(chunk[len(chunk)-1])
+			if err := save(); err != nil {
+				return err
+			}
+			progress(n)
 		}
-		if err := cmd.Close(); err != nil {
+	}
+	if reset {
+		if err := save(); err != nil {
 			return err
 		}
-		last = high
-		progress(n)
-	}
-	if err := save(); err != nil {
-		return err
 	}
 	// Fetch attachment metadata separately so malformed structures cannot discard headers.
 	rows, err := s.db.Query(`SELECT l.uid, m.to_addrs<>'' AND m.to_recipients IN ('[]','null') AND m.cc_recipients IN ('[]','null') FROM message_labels l JOIN messages m ON m.id=l.message_id WHERE l.label=? AND m.has_attachment=-1`, label)
@@ -319,6 +369,15 @@ func (s *Store) syncLabel(ss *session, label string, progress func(int), redial 
 	}
 	if highest != 0 && !ss.cl.Caps().Has(imap.CapCondStore) {
 		highest = 0
+	}
+	if n == 0 && checkpoint != 0 && highest == checkpoint {
+		var local uint32
+		if err := s.db.QueryRow(`SELECT count(*) FROM message_labels WHERE label=?`, label).Scan(&local); err != nil {
+			return err
+		}
+		if local == sel.NumMessages { // no flag changed, nothing came or went
+			return nil
+		}
 	}
 	return s.reconcile(ss.cl, label, sel.UIDValidity, checkpoint, highest)
 }
@@ -619,14 +678,46 @@ func (s *Store) readBodies(ss *session, label string, uids []imap.UID) ([]byte, 
 	return raw, parsed, cmd.Close()
 }
 
-// prefetch is how many of the newest Inbox messages get their bodies
+// prefetchInbox is how many of the Inbox's newest messages get their bodies
 // downloaded after a sync, so the common case opens without a round trip.
-const prefetch, prefetchMax, prefetchBudget = 200, 2 << 20, 32 << 20
+// prefetchShown and prefetchChunk limit one message and one request of
+// Prefetch, which a click may wait for.
+const prefetchInbox, prefetchMax, prefetchBudget, prefetchShown, prefetchChunk = 200, 2 << 20, 32 << 20, 512 << 10, 256 << 10
 
-func (s *Store) missingBodies(label string) ([]imap.UID, error) {
-	rows, err := s.db.Query(`SELECT l.uid, m.size FROM message_labels l JOIN messages m ON m.id=l.message_id
-		WHERE l.label=? AND m.size>0 AND m.size<? AND NOT EXISTS(SELECT 1 FROM bodies b WHERE b.id=m.id)
-		ORDER BY m.date DESC, l.uid DESC LIMIT ?`, label, prefetchMax, prefetch)
+type bodyRef struct {
+	label         string
+	uid, validity uint32
+	size          int
+}
+
+// missingShown says where to download the ids, in order, whose bodies aren't
+// cached and are under prefetchShown, from label where it holds them.
+func (s *Store) missingShown(ids []int64, label string) ([]bodyRef, error) {
+	j, _ := json.Marshal(ids)
+	rows, err := s.db.Query(`SELECT l.label, l.uid, coalesce(st.uidvalidity,0), m.size FROM json_each(?1) i JOIN messages m ON m.id=i.value
+		JOIN message_labels l ON l.message_id=m.id AND l.label=(SELECT label FROM message_labels WHERE message_id=m.id ORDER BY label<>?2, label LIMIT 1)
+		LEFT JOIN label_state st ON st.label=l.label
+		WHERE m.size<?3 AND NOT EXISTS(SELECT 1 FROM bodies b WHERE b.id=m.id) ORDER BY i.key`, string(j), label, prefetchShown)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []bodyRef
+	for rows.Next() {
+		var r bodyRef
+		if err := rows.Scan(&r.label, &r.uid, &r.validity, &r.size); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) missingBodies(label string, newest int) ([]imap.UID, error) {
+	rows, err := s.db.Query(`SELECT uid, size FROM (SELECT l.uid, m.id, m.size, m.date FROM message_labels l JOIN messages m ON m.id=l.message_id
+		WHERE l.label=? ORDER BY m.date DESC, l.uid DESC LIMIT ?) n
+		WHERE size>0 AND size<? AND NOT EXISTS(SELECT 1 FROM bodies b WHERE b.id=n.id)
+		ORDER BY date DESC, uid DESC`, label, newest, prefetchMax)
 	if err != nil {
 		return nil, err
 	}
@@ -648,9 +739,18 @@ func (s *Store) missingBodies(label string) ([]imap.UID, error) {
 	return out, rows.Err()
 }
 
-// pushFlags sends queued read/starred changes to the server. Gmail keeps flags
-// per message, not per label, so storing them in any one folder is enough.
-// Rows stay queued on error, so the next call retries them.
+func (s *Store) prefetchBodies(ss *session, label string, newest int) error {
+	uids, err := s.missingBodies(label, newest)
+	if err != nil {
+		return err
+	}
+	return s.fetchBodies(ss, label, uids)
+}
+
+// pushFlags sends queued read/starred changes to the server, one command per
+// folder and change. Gmail keeps flags per message, not per label, so storing
+// them in any one folder is enough. Rows stay queued on error, so the next
+// call retries them.
 func (s *Store) pushFlags(ss *session) error {
 	type item struct {
 		id          int64
@@ -661,7 +761,8 @@ func (s *Store) pushFlags(ss *session) error {
 	}
 	rows, err := s.db.Query(`SELECT p.message_id, p.flag, p.value, l.label, l.uid, COALESCE(st.uidvalidity, 0) FROM pending_flags p
 		JOIN message_labels l ON l.message_id=p.message_id LEFT JOIN label_state st ON st.label=l.label
-		WHERE l.label=(SELECT min(label) FROM message_labels WHERE message_id=p.message_id) ORDER BY l.label`)
+		WHERE l.label=(SELECT min(label) FROM message_labels WHERE message_id=p.message_id)
+		ORDER BY l.label, st.uidvalidity, p.flag, p.value, l.uid`)
 	if err != nil {
 		return err
 	}
@@ -680,7 +781,20 @@ func (s *Store) pushFlags(ss *session) error {
 		return err
 	}
 	var failed error
-	for _, it := range items {
+	for len(items) > 0 {
+		it := items[0]
+		n := slices.IndexFunc(items, func(o item) bool {
+			return o.label != it.label || o.validity != it.validity || o.flag != it.flag || o.value != it.value
+		})
+		if n < 0 {
+			n = len(items)
+		}
+		n = min(n, batch)
+		uids, ids := make([]imap.UID, n), make([]int64, n)
+		for i, o := range items[:n] {
+			uids[i], ids[i] = imap.UID(o.uid), o.id
+		}
+		items = items[n:]
 		if err := openUIDs(ss, it.label, it.validity); err != nil {
 			failed = errors.Join(failed, err)
 			continue
@@ -690,13 +804,14 @@ func (s *Store) pushFlags(ss *session) error {
 			op = imap.StoreFlagsAdd
 		}
 		store := &imap.StoreFlags{Op: op, Silent: true, Flags: []imap.Flag{imap.Flag(it.flag)}}
-		if err := ss.cl.Store(imap.UIDSetNum(imap.UID(it.uid)), store, nil).Close(); err != nil {
+		if err := ss.cl.Store(imap.UIDSetNum(uids...), store, nil).Close(); err != nil {
 			failed = errors.Join(failed, err)
 			continue
 		}
-		s.touch(it.id) // the server changed after any reconcile already asking it
+		s.touch(ids...) // the server changed after any reconcile already asking it
 		// Only if unchanged: a toggle made during the push stays queued.
-		if _, err := s.db.Exec(`DELETE FROM pending_flags WHERE message_id=? AND flag=? AND value=?`, it.id, it.flag, it.value); err != nil {
+		j, _ := json.Marshal(ids)
+		if _, err := s.db.Exec(`DELETE FROM pending_flags WHERE message_id IN (SELECT value FROM json_each(?)) AND flag=? AND value=?`, string(j), it.flag, it.value); err != nil {
 			failed = errors.Join(failed, err)
 		}
 	}
@@ -715,9 +830,11 @@ var cidRef = regexp.MustCompile(`(?i)cid:[^\s"'<>(),]+`)
 // parseMsg reads a raw message: headers, the HTML to show (plain text wrapped
 // in <pre> if there is no HTML part, cid: images inlined as data URIs), its
 // visible text for search, and its attachments, in a stable order.
-func parseMsg(raw []byte) (*Msg, error) {
-	entity, err := message.Read(bytes.NewReader(raw))
-	if err != nil {
+func parseMsg(raw []byte) (*Msg, error) { return parseReader(bytes.NewReader(raw)) }
+
+func parseReader(raw io.Reader) (*Msg, error) {
+	entity, err := message.Read(raw)
+	if err != nil && !readable(err) {
 		return nil, err
 	}
 	h := mail.Header{Header: entity.Header}
@@ -749,24 +866,35 @@ func parseMsg(raw []byte) (*Msg, error) {
 	m.Unsubscribe, m.OneClick = unsubscribeLink(h.Get("List-Unsubscribe"), h.Get("List-Unsubscribe-Post"))
 
 	cids := map[string]string{}
+	var inline []string // cids in message order
 	htmlBody, err := readMIMEParts(entity, func(part *message.Entity) (string, error) {
 		at, cid := mimeAttachment(part)
 		if at.Name != "" {
-			size, err := io.Copy(io.Discard, part.Body)
-			if err != nil {
-				return "", err
-			}
+			size, _ := io.Copy(io.Discard, part.Body) // a damaged file fails when saved; the text is still readable
 			at.Size = int(size)
 			m.Attachments = append(m.Attachments, at)
 			return "", nil
 		}
+		if at.Type == "text/x-amp-html" {
+			return "", nil
+		}
 		b, err := io.ReadAll(part.Body)
-		if err != nil {
+		if err != nil && !(errors.Is(err, io.ErrUnexpectedEOF) && len(b) > 0) { // cut short: show what arrived
 			return "", err
 		}
 		if cid != "" {
+			if cids[cid] == "" {
+				inline = append(inline, cid)
+			}
 			cids[cid] = "data:" + at.Type + ";base64," + base64.StdEncoding.EncodeToString(b)
 			return "", nil
+		}
+		if !utf8.Valid(b) { // no charset, or a wrong one
+			if enc, _, _ := htmlcharset.DetermineEncoding(b, ""); enc != nil {
+				if decoded, err := enc.NewDecoder().Bytes(b); err == nil {
+					b = decoded
+				}
+			}
 		}
 		if at.Type == "text/plain" {
 			return `<pre style="white-space:pre-wrap;font:inherit">` + html.EscapeString(string(b)) + `</pre>`, nil
@@ -776,15 +904,31 @@ func parseMsg(raw []byte) (*Msg, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read MIME body: %w", err)
 	}
+	m.Text = htmlText(htmlBody)
+	// A small message can repeat one big image thousands of times.
+	room := 64 << 20
+	used := map[string]bool{}
 	m.HTML = cidRef.ReplaceAllStringFunc(htmlBody, func(ref string) string {
 		id, err := url.PathUnescape(ref[4:])
-		if err != nil {
+		if err != nil || cids[id] == "" || len(cids[id]) > room {
 			return ref
 		}
-		return cmp.Or(cids[id], ref)
+		room -= len(cids[id])
+		used[id] = true
+		return cids[id]
 	})
-	m.Text = htmlText(m.HTML)
+	for _, cid := range inline { // nothing in the text shows these, so they'd be lost
+		if !used[cid] && len(cids[cid]) <= room {
+			room -= len(cids[cid])
+			m.HTML += `<p><img src="` + html.EscapeString(cids[cid]) + `"></p>`
+		}
+	}
 	return m, nil
+}
+
+// readable errors leave the part usable, just not decoded.
+func readable(err error) bool {
+	return message.IsUnknownCharset(err) || message.IsUnknownEncoding(err)
 }
 
 func readMIMEParts(part *message.Entity, visit func(*message.Entity) (string, error)) (string, error) {
@@ -793,12 +937,15 @@ func readMIMEParts(part *message.Entity, visit func(*message.Entity) (string, er
 		return visit(part)
 	}
 	var sections []string
-	for {
+	for n := 0; ; n++ {
 		p, err := mr.NextPart()
 		if err == io.EOF {
 			break
 		}
-		if err != nil {
+		if err != nil && !readable(err) {
+			if n > 0 { // cut short: keep the parts that arrived
+				break
+			}
 			return "", err
 		}
 		section, err := readMIMEParts(p, visit)
@@ -822,7 +969,7 @@ func mimeAttachment(part *message.Entity) (Attachment, string) {
 	name := cmp.Or(disposition["filename"], params["name"])
 	at := Attachment{Type: ct}
 	if disp != "attachment" {
-		if name == "" && (ct == "text/html" || ct == "text/plain") {
+		if name == "" && (ct == "text/html" || ct == "text/plain" || ct == "text/x-amp-html") {
 			return at, ""
 		}
 		if cid := strings.Trim(part.Header.Get("Content-Id"), "<> "); cid != "" && strings.HasPrefix(ct, "image/") {
@@ -840,7 +987,7 @@ func selectAttachment(raw io.Reader, index int) (Attachment, io.Reader, error) {
 		return Attachment{}, nil, missing
 	}
 	entity, err := message.Read(raw)
-	if err != nil {
+	if err != nil && !readable(err) {
 		return Attachment{}, nil, err
 	}
 	var selected Attachment
@@ -940,7 +1087,8 @@ func htmlText(s string) string {
 const csp = `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; font-src data:`
 
 // rewrite makes newsletter HTML safe to show: tracking pixels dropped, every
-// remote image routed through imgSrc, refresh/redirect meta removed, CSP added.
+// remote image routed through imgSrc, refresh/redirect meta and tags that can
+// reach the network another way removed, CSP added.
 // Scripts are blocked by the iframe sandbox, not here.
 func rewrite(src string, imgSrc func(u string) string, images bool) string {
 	doc, err := html.Parse(strings.NewReader(src))
@@ -973,7 +1121,7 @@ func rewrite(src string, imgSrc func(u string) string, images bool) string {
 					if t := c.FirstChild; t != nil && t.Type == html.TextNode {
 						t.Data = rewriteCSS(t.Data, imgSrc)
 					}
-				case atom.Script, atom.Iframe, atom.Object, atom.Embed, atom.Meta:
+				case atom.Script, atom.Iframe, atom.Object, atom.Embed, atom.Base, atom.Link, atom.Source, atom.Meta:
 					if c.DataAtom != atom.Meta || attr(c, "http-equiv") != "" {
 						n.RemoveChild(c)
 						c = next
@@ -1008,6 +1156,7 @@ func rewrite(src string, imgSrc func(u string) string, images bool) string {
 		head.InsertBefore(meta, head.FirstChild)
 	}
 	var b strings.Builder
+	b.Grow(len(src) + len(src)/8)
 	if err := html.Render(&b, doc); err != nil {
 		return ""
 	}
@@ -1017,8 +1166,14 @@ func rewrite(src string, imgSrc func(u string) string, images bool) string {
 // cleanURL drops the tabs and line breaks browsers ignore inside URLs, which
 // mail wraps long tracking links with.
 func cleanURL(u string) string {
-	return strings.TrimSpace(strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(u))
+	u = strings.TrimSpace(urlBreaks.Replace(u))
+	if strings.HasPrefix(u, "//") {
+		u = "https:" + u
+	}
+	return u
 }
+
+var urlBreaks = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
 func remote(u string) bool {
 	u = strings.ToLower(u)
@@ -1031,6 +1186,9 @@ var cssImage = regexp.MustCompile(`(?i)(background(?:-image)?\s*:[^;{}]*?url\(\s
 
 // rewriteCSS routes remote background images through imgSrc, as rewrite does for <img>.
 func rewriteCSS(css string, imgSrc func(string) string) string {
+	if !strings.Contains(css, "(") {
+		return css
+	}
 	return cssImage.ReplaceAllStringFunc(css, func(s string) string {
 		p := cssImage.FindStringSubmatch(s)
 		if u := cleanURL(p[3]); remote(u) {
@@ -1088,6 +1246,8 @@ var httpc = &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{
 	// Direct connections let Control validate the actual destination, including redirects.
 	DialContext:         (&net.Dialer{Timeout: 10 * time.Second, Control: imageAddress}).DialContext,
 	TLSHandshakeTimeout: 10 * time.Second,
+	// A newsletter's images mostly come from one server.
+	ForceAttemptHTTP2: true, MaxIdleConnsPerHost: 8, IdleConnTimeout: 90 * time.Second,
 }}
 
 func imageAddress(network, address string, _ syscall.RawConn) error {
@@ -1133,7 +1293,10 @@ var imageDownloads = struct {
 	active map[string]*imageDownload
 }{active: map[string]*imageDownload{}}
 
-var imageCacheMu sync.Mutex
+var imageCacheMu sync.Mutex // guards the img folders and imageCacheSize
+
+// imageCacheSize is each cache's size on disk, so a download needn't list them all.
+var imageCacheSize = map[string]int64{}
 
 // fetchImage returns an image from the disk cache, downloading it once. A hit
 // renews the file's time, which is what sweepImages goes by.
@@ -1205,7 +1368,11 @@ func readImage(dir, path, u string) (body []byte, ctype string, err error) {
 		if writeErr == nil && closeErr == nil {
 			imageCacheMu.Lock()
 			if os.Rename(f.Name(), path) == nil {
-				trimImages(dir, imageTTL)
+				size, known := imageCacheSize[dir]
+				imageCacheSize[dir] = size + int64(len(body))
+				if !known || imageCacheSize[dir] > imageCacheBudget {
+					trimImages(dir, imageTTL)
+				}
 			}
 			imageCacheMu.Unlock()
 		}
@@ -1241,6 +1408,7 @@ func trimImages(dir string, ttl time.Duration) {
 			total += info.Size()
 		}
 	}
+	defer func() { imageCacheSize[dir] = total }()
 	if total <= imageCacheBudget {
 		return
 	}
@@ -1249,7 +1417,7 @@ func trimImages(dir string, ttl time.Duration) {
 		if os.Remove(filepath.Join(imgDir, info.Name())) == nil {
 			total -= info.Size()
 		}
-		if total <= imageCacheBudget {
+		if total <= imageCacheBudget/10*9 { // room for the next downloads
 			break
 		}
 	}

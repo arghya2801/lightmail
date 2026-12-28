@@ -1,5 +1,9 @@
+<script module>
+  // 12 or 24 hours, as Windows is set, wherever a time shows beside en-GB dates.
+  export const { hour12 } = new Intl.DateTimeFormat([], { hour: 'numeric' }).resolvedOptions()
+</script>
+
 <script>
-  import { slide } from 'svelte/transition'
   import { resize } from './resize.js'
   import { adjacentMessage } from './selection.js'
 
@@ -7,8 +11,9 @@
   // sort is "col:dir,..." in priority order. The headings set it: click sorts by that
   // column alone (again flips it), Shift+click adds it as the next level, then flips, then drops it.
   // table lines the headings up as columns over the rows.
-  let { items, selected, current, onpick, onopen, ontoggle, onstar, ondragstart, onmore, el = $bindable(), empty, table, sort, onsort } = $props()
+  let { items, selected, current, onpick, onopen, ontoggle, onstar, ondragstart, onmore, onscrolled, el = $bindable(), empty, table, sort, onsort } = $props()
   let focused = $state(null)
+  let picks = $derived(new Set(selected)) // a plain Set, so 5,000 rows don't each watch the reactive one
   let focusId = $derived(items.some((m) => m.id === focused) ? focused : items.some((m) => m.id === current) ? current : items[0]?.id)
 
   function rowkey(e, m) {
@@ -32,22 +37,27 @@
       e.stopPropagation()
       const stops = [row, ...row.querySelectorAll('input, button')]
       stops[Math.max(0, Math.min(stops.length - 1, stops.indexOf(e.target) + (e.key === 'ArrowRight' ? 1 : -1)))].focus()
-    } else if (e.target === row && (e.key === 'Enter' || e.key === ' ')) {
+    } else if (e.target === row && (e.key === 'Enter' || (e.key === ' ' && (m.id !== current || selected.size)))) { // on the open message, Space pages through it
       e.preventDefault()
       e.stopPropagation()
       e.key === 'Enter' ? onopen(m) : ontoggle(m, e)
     }
   }
 
+  // Built once: making a formatter costs more than the row it formats.
+  const timeFmt = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' })
+  const dayFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' })
+  const yearFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
+  const fullFmt = new Intl.DateTimeFormat('en-GB', { dateStyle: 'full', timeStyle: 'short', hour12 })
   const year = new Date().getFullYear()
   const fmtDate = (s) => {
     const d = new Date(s * 1000)
-    if (d.toDateString() === new Date().toDateString()) return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', ...(d.getFullYear() !== year && { year: 'numeric' }) })
+    if (d.toDateString() === new Date().toDateString()) return timeFmt.format(d)
+    return (d.getFullYear() === year ? dayFmt : yearFmt).format(d)
   }
 
-  // Rows leaving after archive/delete/move fold away; instant when motion is reduced.
-  const out = matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 150
+  const spoken = (m) => [m.read ? 'Read' : 'Unread', m.flagged && 'starred', m.fromName || m.fromAddr, m.subject || '(no subject)', fmtDate(m.date),
+    m.count > 1 && `${m.count} messages`, m.hasAttachment && 'has attachments'].filter(Boolean).join(', ')
 
   const firstDir = { date: 'desc', unread: 'desc', star: 'desc', sender: 'asc', subject: 'asc' }
   let keys = $derived.by(() => {
@@ -74,8 +84,11 @@
       if (e.key === 'Escape') { node.open = false; node.querySelector('summary').focus() }
       if (!e.ctrlKey && !e.metaKey && !e.altKey) e.stopPropagation()
     }
+    const outside = (e) => { if (e.target instanceof Node && !node.contains(e.target)) node.open = false }
     node.addEventListener('keydown', onkey)
-    return { destroy: () => node.removeEventListener('keydown', onkey) }
+    addEventListener('pointerdown', outside)
+    addEventListener('focusin', outside)
+    return { destroy: () => { removeEventListener('pointerdown', outside); removeEventListener('focusin', outside) } }
   }
   function updateSort(next) {
     onsort(next.length ? next.map((k) => k.join(':')).join(',') : 'date:desc')
@@ -89,10 +102,11 @@
   const cols = { unread: 'Unread', star: 'Starred', sender: 'Sender', subject: 'Subject', date: 'Date' }
   const dirNames = { sender: ['A to Z', 'Z to A'], subject: ['A to Z', 'Z to A'], date: ['oldest first', 'newest first'], unread: ['read first', 'unread first'], star: ['unstarred first', 'starred first'] }
   const dirName = (col, d) => dirNames[col][d === 'desc' ? 1 : 0]
-  const full = (s) => new Date(s * 1000).toLocaleString('en-GB', { dateStyle: 'full', timeStyle: 'short' })
+  const full = (s) => fullFmt.format(s * 1000)
 
   function onscroll(e) {
     const t = e.currentTarget
+    onscrolled()
     if (t.scrollTop + t.clientHeight > t.scrollHeight - 400) onmore()
   }
 </script>
@@ -107,7 +121,7 @@
 {/snippet}
 
 <details class="sort-control" use:sortKeys>
-  <summary>Sort</summary>
+  <summary>Sort: {keys.map(([col, dir]) => `${cols[col]}, ${dirName(col, dir)}`).join('; ')}</summary>
   <div class="sort-options">
     <p>Sort levels, in order</p>
     <ol>
@@ -150,13 +164,14 @@
 
 <div class="items" class:table class:selecting={selected.size > 0} bind:this={el} {onscroll} role="grid" aria-multiselectable="true" aria-label="Messages" aria-colcount="5">
   {#each items as m (m.id)}
-    <div class="item" class:unread={!m.read} class:open={current === m.id} class:picked={selected.has(m.id)}
-      data-id={m.id} role="row" aria-selected={selected.has(m.id)} aria-current={current === m.id ? 'true' : undefined}
-      aria-label="{m.read ? 'Read' : 'Unread'}, {m.fromName || m.fromAddr}, {m.subject || '(no subject)'}"
+    {@const picked = picks.has(m.id)}
+    <div class="item" class:unread={!m.read} class:open={current === m.id} class:picked
+      data-id={m.id} role="row" aria-selected={picked} aria-current={current === m.id ? 'true' : undefined}
+      aria-label={spoken(m)}
       tabindex={focusId === m.id ? 0 : -1} draggable="true"
-      onfocusin={() => (focused = m.id)} onclick={(e) => onpick(m, e)} ondblclick={(e) => { if (!e.target.closest('input, button')) onopen(m) }} onkeydown={(e) => rowkey(e, m)} ondragstart={(e) => ondragstart(e, m)}
-      out:slide={{ duration: out }}>
-      <span role="gridcell" class="pick"><input type="checkbox" tabindex="-1" checked={selected.has(m.id)} aria-label="Select {m.subject || 'message'}"
+      onfocusin={() => (focused = m.id)} onclick={(e) => onpick(m, e)} ondblclick={(e) => { if (!e.target.closest('input, button')) onopen(m) }} onkeydown={(e) => rowkey(e, m)} ondragstart={(e) => ondragstart(e, m)}>
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <span role="gridcell" tabindex="-1" class="pick" onclick={(e) => { e.stopPropagation(); ontoggle(m, e) }}><input type="checkbox" tabindex="-1" checked={picked} aria-label="Select {m.subject || 'message'}"
         onclick={(e) => { e.stopPropagation(); ontoggle(m, e) }} /></span>
       <span role="gridcell" class="star"><button class="star-button" tabindex="-1" class:on={m.flagged} aria-label={m.flagged ? 'Unstar' : 'Star'} title="{m.flagged ? 'Unstar' : 'Star'} (s)"
         onclick={(e) => { e.stopPropagation(); onstar(m) }}>{m.flagged ? '★' : '☆'}</button></span>
@@ -171,34 +186,39 @@
 
 <style>
   .sort-control { position: relative; padding: 4px var(--row-px); border-bottom: 1px solid var(--rule); font-size: 12px; }
-  .sort-control summary { cursor: pointer; width: fit-content; }
+  .sort-control summary { cursor: pointer; padding: 3px 0; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sort-control summary:hover, .sort-control[open] summary { color: var(--ink); }
   .sort-options { position: absolute; z-index: 3; top: 100%; left: 0; width: min(460px, 100%); max-height: 60vh; overflow: auto; padding: 12px; background: var(--paper); border: 1px solid var(--rule); box-shadow: 0 4px 12px #0003; }
   .sort-options p { margin: 0 0 8px; }
   .sort-options ol { margin: 0 0 8px; padding-left: 24px; }
-  .sort-options li { margin: 4px 0; }
-  .sort-options li span { display: inline-block; min-width: 12em; }
+  .sort-options li > * { vertical-align: middle; }
+  .sort-options li { margin: 4px 0; white-space: nowrap; }
+  .sort-options li span { display: inline-block; width: calc(100% - 200px); overflow: hidden; text-overflow: ellipsis; }
   .sort-options button { border: 1px solid var(--rule); margin-left: 4px; padding: 2px 4px; }
   .sort-options button:disabled { opacity: 0.5; cursor: default; }
   .sort-options select { margin-left: 4px; padding: 2px; }
   .items { overflow-y: auto; flex: 1; }
   .item {
     display: grid; align-items: center; column-gap: 6px; row-gap: var(--row-gap);
-    grid-template-columns: 16px 18px minmax(0, 1fr) auto;
+    grid-template-columns: 20px 24px minmax(0, 1fr) auto;
     grid-template-areas: 'pick star from date' 'pick star subj subj';
     padding: var(--row-py) var(--row-px) var(--row-py) 6px; border-bottom: 1px solid var(--rule);
     cursor: default; user-select: none; border-left: 3px solid transparent;
     content-visibility: auto; contain-intrinsic-size: auto 60px; /* skip layout and paint for rows out of view */
   }
-  /* Headings share the rows' columns. Cards rows put the subject under the sender,
-     so there Subject sits beside Sender. */
-  .head { grid-template-columns: 16px 18px auto minmax(0, 1fr) auto; grid-template-areas: 'pick star from subj date'; }
+  /* Headings share the rows' columns. Two-line cards have no columns to head; Sort covers them. */
+  :global([data-density='comfortable']) .head:not(.table) { display: none; }
+  .head { grid-template-columns: 20px 24px auto minmax(0, 1fr) auto; grid-template-areas: 'pick star from subj date'; }
   :global([data-density='compact']) .item, :global([data-density='compact']) .head {
-    grid-template-columns: 16px 18px minmax(0, 9em) minmax(0, 1fr) auto;
+    grid-template-columns: 20px 24px minmax(0, 9em) minmax(0, 1fr) auto;
     grid-template-areas: 'pick star from subj date';
+  }
+  @media (max-width: 1100px) {
+    :global([data-density='compact']) .item, :global([data-density='compact']) .head { grid-template-columns: 20px 24px minmax(0, 6em) minmax(0, 1fr) auto; }
   }
   /* Table: fixed columns, so rows line up under the headings. */
   .head.table, .items.table .item {
-    grid-template-columns: 16px 18px var(--col-from, minmax(0, 1.2fr)) minmax(0, 3fr) var(--col-date, 7.5em);
+    grid-template-columns: 20px 24px var(--col-from, minmax(0, 1.2fr)) minmax(0, 3fr) var(--col-date, 7.5em);
     grid-template-areas: 'pick star from subj date';
   }
   /* Same scrollbar gutter on both, so the columns match. */
@@ -222,14 +242,15 @@
   .head .date, .items.table .date { text-align: right; }
   .item:hover { background: color-mix(in srgb, var(--paper) 50%, var(--chrome)); }
   .item:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-  .item.open { background: var(--paper); }
+  .item.open { background: var(--paper); border-left-color: var(--ink); }
   .item.picked { background: var(--picked); border-left-color: var(--focus); }
 
   .pick { grid-area: pick; margin: 0; opacity: 0; }
-  .pick input { margin: 0; }
+  .item .pick { align-self: stretch; display: grid; place-items: center; }
+  .pick input { margin: 0; width: 16px; height: 16px; }
   .item:hover .pick, .selecting .pick, .item:focus-within .pick { opacity: 1; }
   .star { grid-area: star; }
-  .star-button { padding: 0 2px; line-height: 1; color: var(--muted); opacity: 0.5; }
+  .star-button { display: block; width: 24px; height: 24px; padding: 0; line-height: 1; color: var(--muted); opacity: 0.8; }
   .star-button:hover { background: none; opacity: 1; }
   .star-button.on { color: var(--star); opacity: 1; }
 
@@ -240,4 +261,9 @@
   .unread .from, .unread .subj { color: var(--ink); font-weight: 600; }
   .count { color: var(--muted); font-weight: 400; font-size: 12px; font-variant-numeric: tabular-nums; }
   .empty { padding: 32px 24px; }
+  @media (forced-colors: active) {
+    .item { border-left-color: Canvas; }
+    .item.open, .item.picked { border-left-color: Highlight; }
+    .item.open { outline: 2px solid Highlight; outline-offset: -2px; }
+  }
 </style>

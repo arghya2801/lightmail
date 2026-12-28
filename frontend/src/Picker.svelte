@@ -5,8 +5,13 @@
   let filter = $state('')
   let at = $state(0)
   let input = $state()
-  $effect(() => input.focus())
-  let shown = $derived(folders.filter((f) => f.label.toLowerCase().includes(filter.toLowerCase())))
+  $effect(() => {
+    const from = document.activeElement
+    input.focus()
+    return () => from?.isConnected && from.focus()
+  })
+  let words = $derived(filter.toLowerCase().split(/\s+/)) // each must appear, so "clients acme" finds Work/Clients/Acme
+  let shown = $derived(folders.filter((f) => words.every((w) => f.label.toLowerCase().includes(w))))
   $effect(() => {
     filter
     at = 0
@@ -33,10 +38,11 @@
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div class="veil" onclick={onclose}>
   <div class="picker" role="dialog" aria-label={title} tabindex="-1" onclick={(e) => e.stopPropagation()} {onkeydown}>
-    <input bind:this={input} bind:value={filter} placeholder={title} aria-label={title} />
-    <ul role="listbox" aria-label="Folders" bind:this={list}>
+    <input bind:this={input} bind:value={filter} placeholder={title} aria-label={title}
+      role="combobox" aria-expanded="true" aria-controls="folders" aria-activedescendant={shown[at] ? `folder-${at}` : undefined} />
+    <ul id="folders" role="listbox" aria-label="Folders" bind:this={list}>
       {#each shown as f, i (f.name)}
-        <li role="option" aria-selected={i === at}>
+        <li id="folder-{i}" role="option" aria-selected={i === at}>
           <button class:at={i === at} onclick={() => onpick(f.name)} onmouseenter={() => (at = i)} onfocus={() => (at = i)}>{f.label}</button>
         </li>
       {:else}
@@ -47,14 +53,17 @@
 </div>
 
 <style>
-  .veil { position: fixed; inset: 0; z-index: 10; display: flex; justify-content: center; align-items: flex-start; padding-top: 12vh; }
+  .veil { position: fixed; inset: 0; z-index: 10; display: flex; justify-content: center; align-items: flex-start; padding-top: calc(12vh / var(--scale, 1)); }
   .picker {
     width: min(420px, calc(100vw - 32px)); background: var(--paper); border: 1px solid var(--rule); border-radius: 6px;
     box-shadow: 0 12px 32px color-mix(in srgb, var(--ink) 18%, transparent); display: flex; flex-direction: column;
   }
   input { margin: 8px; }
-  ul { list-style: none; margin: 0; padding: 0 0 6px; max-height: 50vh; overflow-y: auto; }
+  ul { list-style: none; margin: 0; padding: 0 0 6px; max-height: calc(50vh / var(--scale, 1)); overflow-y: auto; }
   button { display: block; width: 100%; text-align: left; border-radius: 0; padding: 5px 14px; }
   button.at { background: var(--picked); }
   .none { padding: 6px 14px; }
+  @media (forced-colors: active) {
+    button.at { outline: 2px solid Highlight; outline-offset: -2px; }
+  }
 </style>

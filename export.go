@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 func day(unix int64) string { return time.Unix(unix, 0).Format("2006-01-02") }
@@ -20,10 +21,11 @@ func fileName(m Msg, ext string) string {
 	return safeName(fmt.Sprintf("%s %s - %s", day(m.Date), m.FromName, m.Subject)) + ext
 }
 
-// safeName drops characters Windows refuses in file names and caps the length.
+// safeName drops characters Windows refuses in file names, and invisible ones
+// that can disguise the extension, and caps the length.
 func safeName(name string) string {
 	name = strings.Map(func(r rune) rune {
-		if strings.ContainsRune(`<>:"/\|?*`, r) || r < 32 {
+		if strings.ContainsRune(`<>:"/\|?*`, r) || unicode.In(r, unicode.Cc, unicode.Cf) {
 			return -1
 		}
 		return r
@@ -35,7 +37,7 @@ func safeName(name string) string {
 	stem, _, _ := strings.Cut(name, ".")
 	device := strings.ToUpper(strings.TrimSpace(stem))
 	switch device {
-	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COMÂ¹", "COMÂ²", "COMÂ³", "LPTÂ¹", "LPTÂ²", "LPTÂ³":
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³":
 		name = "_" + name
 	default:
 		if len(device) == 4 && (strings.HasPrefix(device, "COM") || strings.HasPrefix(device, "LPT")) && device[3] >= '1' && device[3] <= '9' {
@@ -72,7 +74,7 @@ func saveEmail(dataDir, saveDir string, m Msg, images bool) (string, error) {
 			sources = append(sources, u)
 		}
 		return prefix + strconv.Itoa(i) + "-"
-	}, images)
+	}, false) // every image ends up inside the file
 	if len(sources) != 0 {
 		replacements := make([]string, 2*len(sources))
 		jobs := make(chan int)

@@ -32,6 +32,8 @@ export function OpenAttachment(arg1:number,arg2:number):Promise<void>;
 
 export function OpenLink(arg1:string):Promise<void>;
 
+export function Prefetch(arg1:Array<number>,arg2:string):Promise<void>;
+
 export function RenameLabel(arg1:string,arg2:string):Promise<void>;
 
 export function SaveAttachment(arg1:number,arg2:number):Promise<string>;
@@ -57,6 +59,8 @@ export function Snooze(arg1:Array<number>,arg2:number):Promise<Array<main.Moved>
 export function Spam(arg1:Array<number>,arg2:string):Promise<Array<main.Moved>>;
 
 export function Sync():Promise<void>;
+
+export function SyncFolder(arg1:string):Promise<void>;
 
 export function Thread(arg1:number):Promise<Array<main.Msg>>;
 
