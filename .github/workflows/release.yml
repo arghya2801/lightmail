@@ -32,7 +32,7 @@ jobs:
           if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME doesn't match productVersion $v in wails.json" }
 
       - run: go test ./...
-      - run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.16.0
+      - run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.7
       - name: Install WiX 3
         run: |
           Invoke-WebRequest https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip -OutFile wix.zip
